@@ -1,0 +1,42 @@
+#!/bin/sh
+# ==============================================================================
+# Independent Out-of-Band (OOB) Alert Dispatch Script Template
+#
+# REQUIREMENT (Red-Team Ops & Escape Veto):
+# - MUST NOT depend on the monitored Bot mail server or TorchLink BFF.
+# - Targets independent enterprise IM webhook / SMS / voice pager.
+# - Used for both live incidents and quarterly 15-minute duty ack drills.
+# ==============================================================================
+
+set -eu
+
+SEVERITY="${1:-CRITICAL}"
+MESSAGE="${2:-TorchLink Zone-A health alert triggered}"
+TIMESTAMP="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+if [ -z "${OOB_ALERT_WEBHOOK_URL:-}" ]; then
+  echo "[oob-alert] ERROR: OOB_ALERT_WEBHOOK_URL is not configured." >&2
+  exit 1
+fi
+
+PAYLOAD=$(cat <<EOF
+{
+  "service": "torchlink-self-hosted-mail",
+  "faultDomain": "zone-b-watchdog",
+  "severity": "${SEVERITY}",
+  "timestamp": "${TIMESTAMP}",
+  "ackSlaMinutes": 15,
+  "primaryDutyPhone": "${ONCALL_PRIMARY_PHONE:-UNSET}",
+  "backupDutyPhone": "${ONCALL_BACKUP_PHONE:-UNSET}",
+  "message": "${MESSAGE}",
+  "breakGlassChecklist": "5m Backup MX active -> 15m inspect originals/deadlines/frozen/in-flight -> 30m safe manual reply from original role address"
+}
+EOF
+)
+
+curl -fsS -X POST "${OOB_ALERT_WEBHOOK_URL}" \
+  -H "Content-Type: application/json" \
+  -H "X-OOB-Alert-Key: ${OOB_ALERT_API_KEY:-}" \
+  -d "${PAYLOAD}"
+
+echo "[oob-alert] Dispatched ${SEVERITY} alert at ${TIMESTAMP}"

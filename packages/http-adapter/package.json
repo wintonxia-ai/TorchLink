@@ -1,0 +1,21 @@
+{
+  "name": "@torchlink/http-adapter",
+  "version": "2.0.0",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wintonxia-ai/TorchLink.git",
+    "directory": "packages/http-adapter"
+  },
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@torchlink/core-sdk": "workspace:*",
+    "zod": "^3.24.2"
+  }
+}

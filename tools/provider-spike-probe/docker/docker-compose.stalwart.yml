@@ -1,0 +1,22 @@
+# TorchLink Provider Capability Spike — 本地 Stalwart 标准协议靶机（单容器）
+# 定位：100% RFC 标准协议基线靶机（IMAP4rev2 / CONDSTORE / QRESYNC / IDLE / SMTPUTF8 / DSN / CalDAV free-busy-query）
+# 使用说明见 tools/provider-spike-probe/README.md
+
+services:
+  stalwart:
+    image: stalwartlabs/mail-server:latest
+    container_name: torchlink-spike-stalwart
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18080:8080"   # HTTP Management UI / REST API / CalDAV
+      - "127.0.0.1:10143:143"    # IMAP (plain/STARTTLS)
+      - "127.0.0.1:10993:993"    # IMAPS
+      - "127.0.0.1:10587:587"    # SMTP Submission
+      - "127.0.0.1:10465:465"    # SMTPS
+    volumes:
+      - stalwart_data:/opt/stalwart-mail
+    environment:
+      - TZ=Asia/Shanghai
+
+volumes:
+  stalwart_data:

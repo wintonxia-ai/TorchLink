@@ -1,0 +1,43 @@
+{
+  "name": "torchlink-web",
+  "private": true,
+  "version": "2.0.0",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wintonxia-ai/TorchLink.git"
+  },
+  "homepage": "https://github.com/wintonxia-ai/TorchLink",
+  "bugs": {
+    "url": "https://github.com/wintonxia-ai/TorchLink/issues"
+  },
+  "packageManager": "pnpm@12.18.0",
+  "scripts": {
+    "dev": "pnpm --filter @torchlink/standalone-shell dev",
+    "dev:http": "pnpm --filter @torchlink/standalone-shell dev:http",
+    "build": "pnpm --filter @torchlink/torchling-mount build && pnpm --filter @torchlink/standalone-shell build && pnpm --filter @torchlink/mcp-server build",
+    "build:prod": "pnpm --filter @torchlink/torchling-mount build && pnpm --filter @torchlink/standalone-shell build:prod",
+    "verify:prod-bundle": "node scripts/verify-prod-bundle.mjs",
+    "spike:probe": "pnpm --filter @torchlink/provider-spike-probe spike:probe",
+    "typecheck": "pnpm -r typecheck",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "@testing-library/jest-dom": "^6.6.3",
+    "@testing-library/react": "^16.2.0",
+    "@testing-library/user-event": "^14.6.1",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "autoprefixer": "^10.4.20",
+    "jsdom": "^26.0.0",
+    "postcss": "^8.5.3",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.2",
+    "vitest": "^3.0.9"
+  }
+}

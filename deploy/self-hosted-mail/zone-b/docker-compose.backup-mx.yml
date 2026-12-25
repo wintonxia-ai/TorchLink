@@ -1,0 +1,164 @@
+# ==============================================================================
+# Zone-B Secondary Fault Domain (Different AZ / Region / Provider from Zone-A)
+#
+# CRITICAL DECOUPLING INVARIANTS:
+# 1. ZERO runtime dependency on Zone-A `mx1`, Zone-A BFF, or Torchling SSO!
+#    When Zone-A experiences complete power loss or network blackhole:
+#    - `backup-mx` (MX 20, pinned stalwartlabs/stalwart:v0.13.3) accepts inbound
+#      mail on TCP 25 within 5 min with 0 bounces, queues original mail for flush
+#      back to Zone-A `mx1`, AND via listener-scoped RFC 5228 `redirect :copy`
+#      delivers a local readable copy (incl. PDF attachments) to isolated
+#      `duty-escape@zone-b.local` served on internal IMAPS 993.
+#    - `escape-webmail` (pinned Roundcube) authenticates against Zone-B LOCAL
+#      `backup-mx:993` (IMAPS) and submits manual replies to Zone-B LOCAL
+#      `tls://backup-mx:587` using the SAME Zone-B independent duty credentials
+#      (`duty-escape@zone-b.local`), so every break-glass reply is strictly gated
+#      by `zone-b-enforce-role-sender` before `backup-mx` relays to Customer-Owned
+#      Compliant SmartHost (`customer-smarthost`) — NEVER bypassing sender controls
+#      and NEVER depending on Zone-A `mx1`!
+#    - Roundcube MUST pre-provision the role identity (`procurement@bot.entity.company.example`)
+#      and lock `identities_level = 3` (via mounted config snippet) so duty staff
+#      cannot ad-hoc forge arbitrary From addresses.
+# 2. SINGLE-ACTIVE AUTO-SEND LOCK: Zone-B NEVER runs TorchLink BFF or automated
+#    Bot senders.
+# 3. `oob-alert-watchdog` uses pre-built pinned `curlimages/curl:8.12.1` (ZERO
+#    runtime `apk add`).
+# ==============================================================================
+
+name: torchlink-zone-b-backup-escape
+
+networks:
+  zone_b_net:
+    driver: bridge
+
+volumes:
+  backup_mx_queue_vol:
+  backup_mx_certs_vol:
+  roundcube_db_vol:
+
+services:
+  # ----------------------------------------------------------------------------
+  # 1. Backup MX (DNS MX 20) + Isolated Duty Mirror Mailbox (IMAPS 993 / Submission 587)
+  # ----------------------------------------------------------------------------
+  backup-mx:
+    image: ${STALWART_IMAGE:-stalwartlabs/stalwart:v0.13.3}
+    container_name: tl-zone-b-backup-mx
+    restart: unless-stopped
+    networks:
+      - zone_b_net
+    ports:
+      - "25:25"                   # Public inbound Backup MX (DNS MX Priority 20)
+      - "127.0.0.1:18080:8080"    # Host loopback-only management queue inspection (NEVER public)
+      - "127.0.0.1:10993:993"     # Host loopback-only read-only IMAP duty INBOX check (NEVER public)
+    volumes:
+      - backup_mx_queue_vol:/opt/stalwart
+      - backup_mx_certs_vol:/etc/stalwart/certs:ro
+      # Render backup-mx.toml.example -> ./config.toml before `docker compose up`
+      - ./config.toml:/opt/stalwart/etc/config.toml:ro
+    environment:
+      - PRIMARY_MX_HOSTNAME=${PRIMARY_MX_HOSTNAME:-mx1.bot.entity.company.example}
+      - BOT_MAIL_SUBDOMAIN=${BOT_MAIL_SUBDOMAIN:-bot.entity.company.example}
+      - STALWART_ADMIN_USER=${STALWART_ADMIN_USER:-admin}
+      - STALWART_ADMIN_PASSWORD=${STALWART_ADMIN_PASSWORD:?set in Zone-B vault/env}
+      # Independent Zone-B isolated duty mirror mailbox credentials (from Zone-B Vault; required)
+      - ZONE_B_DUTY_MAILBOX=${ZONE_B_DUTY_MAILBOX:?ZONE_B_DUTY_MAILBOX must be set}
+      - ZONE_B_DUTY_IMAP_PASSWORD=${ZONE_B_DUTY_IMAP_PASSWORD:?set in Zone-B vault/env}
+      - ZONE_B_ALLOWED_FROM_ADDRESS=${ZONE_B_ALLOWED_FROM_ADDRESS:-procurement@bot.entity.company.example}
+      - SMARTHOST_HOST=${SMARTHOST_HOST:?set customer-owned SmartHost}
+      - SMARTHOST_PORT=${SMARTHOST_PORT:-587}
+      - ZONE_B_SMARTHOST_USERNAME=${ZONE_B_SMARTHOST_USERNAME:?set Zone-B SmartHost user in vault}
+      - ZONE_B_SMARTHOST_PASSWORD=${ZONE_B_SMARTHOST_PASSWORD:?set Zone-B SmartHost pass in vault}
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  # ----------------------------------------------------------------------------
+  # 2. Independent Human Break-Glass Webmail (ZERO dependency on Zone-A mx1/BFF/Torchling)
+  # - Reads outage copies from Zone-B local `ssl://backup-mx:993` as `duty-escape@zone-b.local`
+  # - Submits manual replies to Zone-B local `tls://backup-mx:587` using `%u`/`%p`
+  #   (authenticated `duty-escape@zone-b.local` -> gated by `zone-b-enforce-role-sender`
+  #   -> relayed by `backup-mx` to Customer-Owned SmartHost)
+  # - Startup wrapper atomically generates single-line `/tmp/torchlink-roundcube-virtuser.txt`
+  #   from `ZONE_B_ALLOWED_FROM_ADDRESS` + `ZONE_B_DUTY_MAILBOX` (fail-closed if invalid),
+  #   and mounted `/var/roundcube/config/escape-identity.inc.php` validates exact match and
+  #   enforces `$config['identities_level'] >= 3`.
+  # ----------------------------------------------------------------------------
+  escape-webmail:
+    image: ${ROUNDCUBE_IMAGE:-roundcube/roundcubemail:1.6.9-apache}
+    container_name: tl-zone-b-escape-webmail
+    restart: unless-stopped
+    depends_on:
+      - backup-mx
+    networks:
+      - zone_b_net
+    ports:
+      - "127.0.0.1:8443:80" # Expose strictly behind Zone-B TLS reverse proxy + VPN/IP allowlist
+    volumes:
+      - roundcube_db_vol:/var/roundcube/db
+      # Validates dynamically generated `/tmp/torchlink-roundcube-virtuser.txt` and enforces
+      # identities_level >= 3 (no static virtuser file mounted to eliminate drift).
+      - ./roundcube-escape-identity.inc.php:/var/roundcube/config/escape-identity.inc.php:ro
+    environment:
+      - ROUNDCUBEMAIL_DB_TYPE=sqlite
+      - ROUNDCUBEMAIL_DEFAULT_HOST=${ZONE_B_BREAKGLASS_IMAP_HOST:-ssl://backup-mx}
+      - ROUNDCUBEMAIL_DEFAULT_PORT=${ZONE_B_BREAKGLASS_IMAP_PORT:-993}
+      # Route outbound through Zone-B backup-mx:587 (gated by zone-b-enforce-role-sender -> SmartHost)
+      - ROUNDCUBEMAIL_SMTP_SERVER=${ZONE_B_BREAKGLASS_SMTP_HOST:-tls://backup-mx}
+      - ROUNDCUBEMAIL_SMTP_PORT=${ZONE_B_BREAKGLASS_SMTP_PORT:-587}
+      - ROUNDCUBEMAIL_SMTP_USER=%u
+      - ROUNDCUBEMAIL_SMTP_PASS=%p
+      - ROUNDCUBEMAIL_DES_KEY=${ZONE_B_ROUNDCUBE_DES_KEY:?set 24-char secret in Zone-B vault}
+      - ROUNDCUBEMAIL_UPLOAD_MAX_FILESIZE=10M
+      - ZONE_B_DUTY_MAILBOX=${ZONE_B_DUTY_MAILBOX:?ZONE_B_DUTY_MAILBOX must be set}
+      - ZONE_B_ALLOWED_FROM_ADDRESS=${ZONE_B_ALLOWED_FROM_ADDRESS:?ZONE_B_ALLOWED_FROM_ADDRESS must be set}
+      - ZONE_B_ROUNDCUBE_IDENTITIES_LEVEL=${ZONE_B_ROUNDCUBE_IDENTITIES_LEVEL:-3}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        php <<'PHP'
+        <?php
+        $$pattern = '/^[A-Za-z0-9.!#$$%&\'*+\/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$$/D';
+        foreach (['ZONE_B_ALLOWED_FROM_ADDRESS', 'ZONE_B_DUTY_MAILBOX'] as $$name) {
+            $$val = getenv($$name);
+            if (!is_string($$val) || filter_var($$val, FILTER_VALIDATE_EMAIL) === false || preg_match($$pattern, $$val) !== 1) {
+                fwrite(STDERR, "[escape-webmail] FATAL: invalid email format in {$$name}\n");
+                exit(1);
+            }
+        }
+        PHP
+        printf '%s %s\n' "$${ZONE_B_ALLOWED_FROM_ADDRESS}" "$${ZONE_B_DUTY_MAILBOX}" > /tmp/torchlink-roundcube-virtuser.txt.tmp
+        chmod 0644 /tmp/torchlink-roundcube-virtuser.txt.tmp
+        mv -f /tmp/torchlink-roundcube-virtuser.txt.tmp /tmp/torchlink-roundcube-virtuser.txt
+        exec /docker-entrypoint.sh apache2-foreground
+
+  # ----------------------------------------------------------------------------
+  # 3. Independent Out-of-Band (OOB) Alert Watchdog
+  # Uses pre-built pinned curlimages/curl:8.12.1 — ZERO runtime `apk add`!
+  # MUST NEVER send alerts through the monitored mail server.
+  # ----------------------------------------------------------------------------
+  oob-alert-watchdog:
+    image: ${OOB_WATCHDOG_IMAGE:-curlimages/curl:8.12.1}
+    container_name: tl-zone-b-oob-watchdog
+    restart: unless-stopped
+    networks:
+      - zone_b_net
+    volumes:
+      - ./oob-alert-webhook.sh.example:/usr/local/bin/oob-alert-webhook.sh:ro
+    environment:
+      - PRIMARY_HEALTH_URL=https://${PRIMARY_MX_HOSTNAME:-mx1.bot.entity.company.example}/api/v1/health
+      - PRIMARY_MX_HOST=${PRIMARY_MX_HOSTNAME:-mx1.bot.entity.company.example}
+      - OOB_ALERT_WEBHOOK_URL=${OOB_ALERT_WEBHOOK_URL:?set independent webhook}
+      - OOB_ALERT_API_KEY=${OOB_ALERT_API_KEY:?set OOB API key}
+      - ONCALL_PRIMARY_PHONE=${ONCALL_PRIMARY_PHONE:?set primary duty phone}
+      - ONCALL_BACKUP_PHONE=${ONCALL_BACKUP_PHONE:?set backup duty phone}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        while true; do
+          if ! curl -fsS --max-time 5 "$${PRIMARY_HEALTH_URL}" >/dev/null 2>&1; then
+            /bin/sh /usr/local/bin/oob-alert-webhook.sh "CRITICAL" "Zone-A Primary unreachable; Zone-B Backup MX (MX 20) & local readable replica active. Duty acknowledgment required within 15 minutes from T0."
+          fi
+          sleep 60
+        done

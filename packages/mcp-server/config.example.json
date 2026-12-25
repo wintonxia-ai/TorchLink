@@ -1,0 +1,5 @@
+{
+  "bffUrl": "http://127.0.0.1:8787",
+  "botCredential": "tlbot_REPLACE_WITH_ONE_TIME_ISSUED_CREDENTIAL",
+  "timeoutMs": 15000
+}

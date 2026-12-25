@@ -1,0 +1,26 @@
+{
+  "name": "@torchlink/provider-spike-probe",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wintonxia-ai/TorchLink.git",
+    "directory": "tools/provider-spike-probe"
+  },
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "esbuild src/cli.ts --bundle --platform=node --format=esm --outfile=dist/cli.mjs",
+    "spike:probe": "node scripts/run-cli.mjs"
+  },
+  "dependencies": {
+    "@torchlink/core-sdk": "workspace:*",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.2"
+  }
+}

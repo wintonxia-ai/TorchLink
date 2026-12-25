@@ -1,0 +1,72 @@
+# ==============================================================================
+# Stalwart Mail & Collaboration Server CE (v0.13.3 — Unmodified Official Image)
+# Single-Host Quickstart Local Loopback Configuration
+#
+# - Declares explicit `[config] local-keys` so all file-managed sections stay
+#   authoritative across restarts without database config drift
+# - Copied into writable `/opt/stalwart/etc/config.toml` by `stalwart-config-init`
+# - Container-internal HTTP 8080 for JMAP / CalDAV / Management API / /healthz/live
+# - Delivers local demo domains (`bot.acme.example`, `acme.example`) directly
+#   to local mailboxes for out-of-the-box end-to-end Quickstart testing
+# ==============================================================================
+
+[config]
+local-keys = [
+  "store.*",
+  "directory.*",
+  "tracer.*",
+  "server.*",
+  "!server.blocked-ip.*",
+  "!server.allowed-ip.*",
+  "authentication.fallback-admin.*",
+  "storage.*",
+  "session.*",
+  "queue.*",
+  "cluster.*",
+  "config.local-keys.*",
+]
+
+[server]
+hostname = "mx1.bot.acme.example"
+max-connections = 256
+
+# Container-internal HTTP listener for JMAP / CalDAV / Management API / healthz
+[server.listener.http]
+bind = ["0.0.0.0:8080"]
+protocol = "http"
+
+# Container-internal SMTP listener (not published on host port 25)
+[server.listener.smtp]
+bind = ["0.0.0.0:2525"]
+protocol = "smtp"
+
+[directory.internal]
+type = "internal"
+store = "rocksdb"
+
+[storage]
+data = "rocksdb"
+fts = "rocksdb"
+blob = "rocksdb"
+lookup = "rocksdb"
+directory = "internal"
+
+[store.rocksdb]
+type = "rocksdb"
+path = "/opt/stalwart/data"
+compression = "lz4"
+
+# Restrict SMTP RCPT relay strictly to Quickstart local demo domains
+[session.rcpt]
+relay = "rcpt_domain == 'bot.acme.example' || rcpt_domain == 'acme.example'"
+
+# Local-first delivery strategy using built-in Stalwart v0.13 routes ('local' / 'mx')
+[queue.strategy]
+route = [
+  { if = "rcpt_domain == 'bot.acme.example' || rcpt_domain == 'acme.example' || is_local_domain('*', rcpt_domain)", then = "'local'" },
+  { else = "'mx'" },
+]
+
+[authentication.fallback-admin]
+user = "%{env:STALWART_ADMIN_USER}%"
+secret = "%{env:STALWART_ADMIN_PASSWORD}%"

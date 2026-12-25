@@ -1,0 +1,392 @@
+import type { FastifyInstance } from 'fastify';
+import type { BffStore, ResolvedInboundRecipient } from '../store/types';
+import {
+  extractEmailsList,
+  ResendInboundClient,
+  ResendInboundClientError,
+} from '../webhooks/resend-inbound-client';
+import { verifySvixWebhookSignature } from '../webhooks/svix-verify';
+
+export interface InboundWebhookConfig {
+  webhookSecret?: string;
+  resendApiKey?: string;
+  resendApiKeyFile?: string;
+  resendApiBaseUrl?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  nowSecProvider?: () => number;
+}
+
+export interface InboundWebhookRouteDeps {
+  store: BffStore;
+  config?: InboundWebhookConfig;
+}
+
+interface ResendWebhookEnvelope {
+  type?: unknown;
+  created_at?: unknown;
+  data?: Record<string, unknown>;
+}
+
+function dedupeEmailsOrdered(lists: string[][]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const list of lists) {
+    for (const raw of list) {
+      const lower = raw.trim().toLowerCase();
+      if (lower && !seen.has(lower)) {
+        seen.add(lower);
+        result.push(lower);
+      }
+    }
+  }
+  return result;
+}
+
+function dedupeRecipientsByScope(
+  recipients: ResolvedInboundRecipient[],
+): ResolvedInboundRecipient[] {
+  const seenScope = new Set<string>();
+  const deduped: ResolvedInboundRecipient[] = [];
+  for (const rec of recipients) {
+    const scopeKey = `${rec.scope.tenantId}::${rec.scope.legalEntityId}::${rec.scope.projectId}`;
+    if (!seenScope.has(scopeKey)) {
+      seenScope.add(scopeKey);
+      deduped.push(rec);
+    }
+  }
+  return deduped;
+}
+
+function extractInboundAuthSummary(rawHeaders: Record<string, string>): {
+  spf: 'pass' | 'fail' | 'none';
+  dkim: 'pass' | 'fail' | 'none';
+  dmarc: 'pass' | 'fail' | 'none';
+  summary: string;
+  e1Eligible: boolean;
+} {
+  const authHeader = rawHeaders['authentication-results'] ?? '';
+  const matchMechanism = (name: 'spf' | 'dkim' | 'dmarc'): 'pass' | 'fail' | 'none' => {
+    const re = new RegExp(`\\b${name}=(pass|fail|softfail|hardfail|permerror)\\b`, 'i');
+    const m = authHeader.match(re);
+    if (!m) return 'none';
+    return m[1].toLowerCase() === 'pass' ? 'pass' : 'fail';
+  };
+
+  const spf = matchMechanism('spf');
+  const dkim = matchMechanism('dkim');
+  const dmarc = matchMechanism('dmarc');
+  const e1Eligible = spf === 'pass' && dkim === 'pass' && dmarc === 'pass';
+
+  return {
+    spf,
+    dkim,
+    dmarc,
+    e1Eligible,
+    summary: e1Eligible
+      ? 'SPF/DKIM/DMARC 域认证通过（代表权仍需独立核实）。'
+      : '已通过签名入站校验落箱（发件方域认证或代表权未经第三方核验）。',
+  };
+}
+
+/**
+ * Registers `POST /api/v1/webhooks/resend/inbound` inside an isolated Fastify encapsulated plugin.
+ * - Captures raw unparsed string body ONLY inside this plugin scope (never affects other JSON routes)
+ * - Strictly authenticated by Svix HMAC-SHA256 signature (zero Cookie/CSRF/authenticateRequest)
+ * - Fail-closed HTTP 503 when signing secret is unconfigured
+ * - Retry-safe idempotency: transient 5xx/network upstream failures return HTTP 502 and mark `failed`
+ */
+export async function registerInboundWebhookRoutes(
+  app: FastifyInstance,
+  deps: InboundWebhookRouteDeps,
+): Promise<void> {
+  const { store, config } = deps;
+
+  const inboundClient = new ResendInboundClient({
+    apiKey: config?.resendApiKey,
+    apiKeyFile: config?.resendApiKeyFile,
+    baseUrl: config?.resendApiBaseUrl,
+    fetchImpl: config?.fetchImpl,
+    timeoutMs: config?.timeoutMs,
+  });
+
+  await app.register(async function resendInboundWebhookPlugin(instance) {
+    // Scoped strictly to this encapsulated plugin: preserve exact raw string for Svix HMAC verification
+    instance.addContentTypeParser(
+      'application/json',
+      { parseAs: 'string' },
+      (_request, body, done) => {
+        done(null, typeof body === 'string' ? body : body.toString('utf8'));
+      },
+    );
+
+    instance.post('/api/v1/webhooks/resend/inbound', async (request, reply) => {
+      const rawBody =
+        typeof request.body === 'string'
+          ? request.body
+          : Buffer.isBuffer(request.body)
+            ? request.body.toString('utf8')
+            : '';
+
+      // 1. Verify Svix HMAC-SHA256 signature over exact raw body BEFORE JSON.parse
+      const verified = verifySvixWebhookSignature({
+        webhookSecret: config?.webhookSecret,
+        headers: request.headers as Record<string, string | string[] | undefined>,
+        rawBody,
+        nowSec: config?.nowSecProvider ? config.nowSecProvider() : undefined,
+      });
+
+      if (!verified.ok) {
+        return reply.code(verified.statusCode).send({
+          ok: false,
+          code: verified.code,
+          message: verified.message,
+        });
+      }
+
+      // 2. Parse verified JSON body
+      let envelope: ResendWebhookEnvelope;
+      try {
+        const parsed = JSON.parse(rawBody) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return reply.code(400).send({
+            ok: false,
+            code: 'INVALID_PAYLOAD',
+            message: 'Webhook 请求体必须是合法的 JSON 对象',
+          });
+        }
+        envelope = parsed as ResendWebhookEnvelope;
+      } catch {
+        return reply.code(400).send({
+          ok: false,
+          code: 'INVALID_JSON',
+          message: 'Webhook JSON 解析失败',
+        });
+      }
+
+      const eventType = typeof envelope.type === 'string' ? envelope.type.trim() : '';
+      if (!eventType) {
+        return reply.code(400).send({
+          ok: false,
+          code: 'INVALID_EVENT_TYPE',
+          message: '缺少有效的 Webhook 事件类型',
+        });
+      }
+
+      // 3. Ignore non-email.received events cleanly with HTTP 200
+      if (eventType !== 'email.received') {
+        return reply.code(200).send({
+          ok: true,
+          ignored: true,
+          eventType,
+        });
+      }
+
+      const data =
+        envelope.data && typeof envelope.data === 'object' && !Array.isArray(envelope.data)
+          ? envelope.data
+          : undefined;
+      const providerEmailId =
+        typeof data?.email_id === 'string' && data.email_id.trim()
+          ? data.email_id.trim()
+          : '';
+
+      if (!providerEmailId) {
+        return reply.code(400).send({
+          ok: false,
+          code: 'MISSING_EMAIL_ID',
+          message: 'email.received 事件缺少 data.email_id',
+        });
+      }
+
+      // 4. Idempotency claim (only status='ingested' blocks redelivery; failed attempts remain retryable)
+      const claim = await store.claimInboundWebhookEvent({
+        svixId: verified.svixId,
+        provider: 'resend',
+        eventType,
+        providerEmailId,
+      });
+
+      if (claim.state === 'duplicate') {
+        return reply.code(200).send({
+          ok: true,
+          duplicate: true,
+          svixId: verified.svixId,
+          emailId: providerEmailId,
+          threadId: claim.existing.matchedThreadId,
+        });
+      }
+
+      // 5. Fetch full inbound email content from Receiving API
+      if (!inboundClient.hasConfiguredApiKey()) {
+        await store.finalizeInboundWebhookEvent({
+          svixId: verified.svixId,
+          status: 'failed',
+          detail: 'receiving_api_key_not_configured',
+        });
+        return reply.code(503).send({
+          ok: false,
+          code: 'CONFIG_NOT_READY',
+          message: '入站拉信凭据未配置（fail-closed）',
+        });
+      }
+
+      let email;
+      try {
+        email = await inboundClient.fetchReceivedEmail(providerEmailId);
+      } catch (err) {
+        const detail =
+          err instanceof ResendInboundClientError
+            ? `upstream_fetch_failed(status=${err.statusCode ?? 'network'}): ${err.message}`
+            : `upstream_fetch_failed: ${err instanceof Error ? err.message : 'unknown'}`;
+
+        await store.finalizeInboundWebhookEvent({
+          svixId: verified.svixId,
+          status: 'failed',
+          detail,
+        });
+
+        return reply.code(502).send({
+          ok: false,
+          code: 'UPSTREAM_FETCH_FAILED',
+          retryable: true,
+          message: '拉取入站邮件正文失败，已标记待重试状态',
+        });
+      }
+
+      // 6. Resolve recipient mailbox ownership (priority: received_for -> to -> cc)
+      const webhookReceivedFor = extractEmailsList(data?.received_for);
+      const webhookTo = extractEmailsList(data?.to);
+      const webhookCc = extractEmailsList(data?.cc);
+
+      const priorityReceivedFor = dedupeEmailsOrdered([email.receivedFor, webhookReceivedFor]);
+      const fallbackToCc = dedupeEmailsOrdered([email.to, webhookTo, email.cc, webhookCc]);
+
+      let matchedRecipients =
+        priorityReceivedFor.length > 0
+          ? await store.resolveInboundRecipients(priorityReceivedFor)
+          : [];
+
+      if (matchedRecipients.length === 0 && fallbackToCc.length > 0) {
+        matchedRecipients = await store.resolveInboundRecipients(fallbackToCc);
+      }
+
+      const uniqueScopeTargets = dedupeRecipientsByScope(matchedRecipients);
+
+      if (uniqueScopeTargets.length === 0) {
+        await store.finalizeInboundWebhookEvent({
+          svixId: verified.svixId,
+          status: 'ignored',
+          rfcMessageId: email.rfcMessageId,
+          detail: 'unmatched_recipient',
+        });
+        return reply.code(200).send({
+          ok: true,
+          ignored: true,
+          reason: 'unmatched_recipient',
+        });
+      }
+
+      // 7. Ingest into each matched isolation scope with thread merging & audit trail
+      const authSummary = extractInboundAuthSummary(email.rawHeaders);
+      const ingestedResults: Array<{
+        recipientMailbox: string;
+        threadId: string;
+        messageId: string;
+        mergedIntoExistingThread: boolean;
+        matchStrategy: string;
+      }> = [];
+
+      try {
+        for (const target of uniqueScopeTargets) {
+          const result = await store.ingestInboundEmail({
+            scope: target.scope,
+            recipientKind: target.kind,
+            recipientMailbox: target.recipientMailbox,
+            mailboxId: target.mailboxId,
+            bot: target.bot,
+            botDisabledOrRevoked: target.botDisabledOrRevoked,
+            provider: 'resend',
+            providerEmailId,
+            svixId: verified.svixId,
+            rfcMessageId: email.rfcMessageId,
+            referencedMessageIds: email.referencedMessageIds,
+            fromName: email.fromName,
+            fromEmail: email.fromEmail,
+            to: dedupeEmailsOrdered([email.to, webhookTo]),
+            cc: dedupeEmailsOrdered([email.cc, webhookCc]),
+            subject: email.subject,
+            bodyText: email.bodyText,
+            snippet: email.snippet,
+            sentAtIso: email.createdAtIso,
+            attachments: email.attachments,
+            authSummary,
+          });
+
+          await store.appendAuditEvent({
+            scope: target.scope,
+            actorPrincipalId: 'system:inbound_webhook',
+            eventType: 'mail.inbound.webhook_ingested',
+            resourceType: 'mail_thread',
+            resourceId: result.thread.id,
+            payload: {
+              provider: 'resend',
+              svixId: verified.svixId,
+              providerEmailId,
+              rfcMessageId: email.rfcMessageId ?? null,
+              recipientMailbox: target.recipientMailbox,
+              recipientKind: target.kind,
+              botId: target.bot?.record.id ?? null,
+              botDisabledOrRevoked: Boolean(target.botDisabledOrRevoked),
+              mergedIntoExistingThread: result.mergedIntoExistingThread,
+              matchStrategy: result.matchStrategy,
+              messageId: result.message.id,
+            },
+          });
+
+          ingestedResults.push({
+            recipientMailbox: target.recipientMailbox,
+            threadId: result.thread.id,
+            messageId: result.message.id,
+            mergedIntoExistingThread: result.mergedIntoExistingThread,
+            matchStrategy: result.matchStrategy,
+          });
+        }
+      } catch (err) {
+        await store.finalizeInboundWebhookEvent({
+          svixId: verified.svixId,
+          status: 'failed',
+          rfcMessageId: email.rfcMessageId,
+          detail: `ingest_failed: ${err instanceof Error ? err.message : 'unknown'}`,
+        });
+        return reply.code(500).send({
+          ok: false,
+          code: 'INGEST_FAILED',
+          message: '入站邮件落库失败',
+        });
+      }
+
+      const primary = ingestedResults[0];
+      await store.finalizeInboundWebhookEvent({
+        svixId: verified.svixId,
+        status: 'ingested',
+        rfcMessageId: email.rfcMessageId,
+        recipientMailbox: primary.recipientMailbox,
+        matchedThreadId: primary.threadId,
+        matchedMessageId: primary.messageId,
+        detail: `ingested:${primary.matchStrategy}`,
+      });
+
+      return reply.code(200).send({
+        ok: true,
+        ingested: true,
+        threadId: primary.threadId,
+        messageId: primary.messageId,
+        merged: primary.mergedIntoExistingThread,
+        matchStrategy: primary.matchStrategy,
+        recipientMailbox: primary.recipientMailbox,
+        ingestedCount: ingestedResults.length,
+      });
+    });
+  });
+}

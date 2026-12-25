@@ -1,0 +1,13 @@
+﻿node_modules/
+dist/
+.vite/
+*.log
+.env
+.env.local
+.env.quickstart
+.env.spike.local
+*.capability.local.json
+*.local.report.md
+spike-reports/*.local.*
+playwright-report/
+test-results/

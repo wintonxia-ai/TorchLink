@@ -1,0 +1,144 @@
+# ==============================================================================
+# Stalwart Mail & Collaboration Server (Community Edition >= v0.13.3 — Unmodified)
+# Zone-A Primary Configuration Template (Single-Tenant, Per-Customer Isolated)
+#
+# Deployment step: copy this template to ./config.toml and inject secrets via Vault.
+# ==============================================================================
+
+[config]
+local-keys = [
+  "store.*",
+  "directory.*",
+  "tracer.*",
+  "server.*",
+  "!server.blocked-ip.*",
+  "!server.allowed-ip.*",
+  "authentication.fallback-admin.*",
+  "certificate.*",
+  "storage.*",
+  "auth.*",
+  "signature.*",
+  "session.*",
+  "queue.*",
+  "cluster.*",
+  "config.local-keys.*",
+]
+
+[server]
+hostname = "mx1.bot.entity.company.example"
+max-connections = 2048
+
+[server.listener.smtp]
+bind = ["[::]:25"]
+protocol = "smtp"
+
+[server.listener.submissions]
+bind = ["[::]:465"]
+protocol = "smtp"
+tls.implicit = true
+
+[server.listener.submission]
+bind = ["[::]:587"]
+protocol = "smtp"
+
+[server.listener.imaps]
+bind = ["[::]:993"]
+protocol = "imap"
+tls.implicit = true
+
+# JMAP / CalDAV / Management HTTP API exposed ONLY on internal/loopback interface
+[server.listener.http]
+bind = ["0.0.0.0:8080"]
+protocol = "http"
+
+[certificate.default]
+cert = "%{file:/etc/stalwart/certs/fullchain.pem}%"
+private-key = "%{file:/etc/stalwart/certs/privkey.pem}%"
+default = true
+
+# ------------------------------------------------------------------------------
+# Single-Tenant Independent Bot Subdomain & Directory Isolation (/opt/stalwart)
+# ------------------------------------------------------------------------------
+[directory.internal]
+type = "internal"
+store = "rocksdb"
+
+[storage]
+data = "rocksdb"
+fts = "rocksdb"
+blob = "rocksdb"
+lookup = "rocksdb"
+directory = "internal"
+
+[store.rocksdb]
+type = "rocksdb"
+path = "/opt/stalwart/data"
+compression = "lz4"
+
+# ------------------------------------------------------------------------------
+# Inbound Authentication & Forged Header Sanitization
+# ------------------------------------------------------------------------------
+[auth.dkim]
+verify = "relaxed"
+
+[auth.spf]
+verify.ehlo = "relaxed"
+verify.mail-from = "relaxed"
+
+[auth.dmarc]
+verify = "relaxed"
+
+[session.data]
+auth-results-id = "mx1.bot.entity.company.example"
+
+[session.data.headers]
+remove = ["Authentication-Results", "ARC-Authentication-Results"]
+add-auth-results = true
+
+# ------------------------------------------------------------------------------
+# Outbound DKIM Signing (2048-bit RSA dedicated to this legal entity subdomain)
+# ------------------------------------------------------------------------------
+[signature."bot-entity-rsa2048"]
+private-key = "%{file:/etc/stalwart/certs/dkim-bot-entity-rsa2048.key}%"
+domain = "bot.entity.company.example"
+selector = "tl202612"
+headers = ["From", "To", "Cc", "Date", "Subject", "Message-ID", "In-Reply-To", "References", "MIME-Version", "Content-Type"]
+algorithm = "rsa-sha256"
+canonicalization = "relaxed/relaxed"
+set-body-length = false
+report = true
+
+# ------------------------------------------------------------------------------
+# Outbound Routing: Customer-Owned Compliant SmartHost / Enterprise Mail Relay
+# STRICTLY per-customer outbound TLS 465/587.
+# FORBIDDEN: shared cross-customer platform relay or unauthorized mass-mail pool.
+# ------------------------------------------------------------------------------
+[queue.route."customer-smarthost"]
+type = "relay"
+address = "%{env:SMARTHOST_HOST}%"
+port = 587
+protocol = "smtp"
+tls.implicit = false
+tls.allow-invalid-certs = false
+auth.username = "%{env:SMARTHOST_USERNAME}%"
+auth.secret = "%{env:SMARTHOST_PASSWORD}%"
+
+[queue.strategy]
+route = [
+  { if = "is_local_domain('*', rcpt_domain)", then = "'local'" },
+  { else = "'customer-smarthost'" },
+]
+
+[queue.limiter.outbound-default]
+concurrency = 4
+rate = "60/1h"
+
+[queue.outbound]
+tls.dane = "optional"
+tls.mta-sts = "optional"
+tls.starttls = "require"
+ip-strategy = "ipv4_only"
+
+[authentication.fallback-admin]
+user = "%{env:STALWART_ADMIN_USER}%"
+secret = "%{env:STALWART_ADMIN_PASSWORD}%"

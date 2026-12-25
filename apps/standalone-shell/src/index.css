@@ -1,0 +1,11 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body {
+  background-color: var(--canvas);
+  color: var(--foreground);
+  font-family: var(--torchlink-font-sans);
+  font-size: 13.5px;
+  line-height: 1.5;
+}

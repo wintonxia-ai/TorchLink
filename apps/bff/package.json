@@ -1,0 +1,35 @@
+{
+  "name": "@torchlink/bff",
+  "version": "2.0.0",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wintonxia-ai/TorchLink.git",
+    "directory": "apps/bff"
+  },
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "build": "esbuild src/main.ts --bundle --platform=node --format=esm --target=node22 --external:fastify --external:@fastify/cookie --external:pg --external:zod --outfile=dist/main.js",
+    "start": "node dist/main.js",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run tests"
+  },
+  "dependencies": {
+    "@fastify/cookie": "^11.0.2",
+    "@torchlink/core-sdk": "workspace:*",
+    "fastify": "^5.2.1",
+    "pg": "^8.14.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@torchlink/http-adapter": "workspace:*",
+    "@types/node": "^22.13.10",
+    "@types/pg": "^8.11.11",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.19.3"
+  }
+}

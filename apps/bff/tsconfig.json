@@ -1,0 +1,12 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "lib": ["ES2022"],
+    "paths": {
+      "@torchlink/core-sdk": ["../../packages/core-sdk/src/index.ts"],
+      "@torchlink/http-adapter": ["../../packages/http-adapter/src/index.ts"]
+    }
+  },
+  "include": ["src", "tests"]
+}

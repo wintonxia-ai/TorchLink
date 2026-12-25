@@ -1,0 +1,211 @@
+# ==============================================================================
+# TorchLink Single-Host One-Command Quickstart (Docker Compose)
+#
+# Stack:
+#   1. postgres       (postgres:16.6-alpine, internal)
+#   2. db-migrate     (one-shot idempotent runner: SQL 001..008 + demo seed)
+#   3. stalwart-mail  (unmodified stalwartlabs/stalwart:v0.13.3, AGPLv3, IPC only)
+#   4. stalwart-init  (one-shot idempotent domain & demo mailbox bootstrap)
+#   5. torchlink-bff  (apps/bff Node.js 22 + Fastify control plane)
+#   6. torchlink-web  (apps/standalone-shell production SPA + nginx /api proxy)
+#
+# Quickstart usage:
+#   cp .env.quickstart.example .env.quickstart
+#   docker compose -f docker-compose.quickstart.yml --env-file .env.quickstart up -d --build
+#   curl -fsS http://localhost:8080/api/v1/health
+#
+# WARNING: LOCAL DEMO ONLY. For production, see deploy/self-hosted-mail/ & SECURITY.md.
+# ==============================================================================
+
+name: torchlink-quickstart
+
+networks:
+  quickstart_internal:
+    driver: bridge
+
+volumes:
+  quickstart_pg_data:
+  quickstart_stalwart_data:
+  quickstart_handover_staging:
+
+services:
+  # ----------------------------------------------------------------------------
+  # 1. PostgreSQL 16 Control-Plane Database
+  # ----------------------------------------------------------------------------
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:16.6-alpine}
+    restart: unless-stopped
+    networks:
+      - quickstart_internal
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB:-torchlink_bff}
+      - POSTGRES_USER=${POSTGRES_USER:-torchlink_bff_app}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.quickstart}
+    volumes:
+      - quickstart_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-torchlink_bff_app} -d ${POSTGRES_DB:-torchlink_bff}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  # ----------------------------------------------------------------------------
+  # 2. One-Shot Idempotent DB Migrations (001..008) & Quickstart Demo Seed
+  # ----------------------------------------------------------------------------
+  db-migrate:
+    image: torchlink-bff:quickstart
+    build:
+      context: .
+      dockerfile: apps/bff/Dockerfile
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - quickstart_internal
+    volumes:
+      - ./deploy/quickstart/init-quickstart.mjs:/app/deploy/quickstart/init-quickstart.mjs:ro
+    environment:
+      - DATABASE_URL=${DATABASE_URL:?set DATABASE_URL in .env.quickstart}
+      - QUICKSTART_DEMO_PASSWORD=${QUICKSTART_DEMO_PASSWORD:-TorchLinkDemo2026}
+      - QUICKSTART_BOT_DOMAIN=${QUICKSTART_BOT_DOMAIN:-bot.acme.example}
+    entrypoint: ["node", "/app/deploy/quickstart/init-quickstart.mjs"]
+    command: ["--mode=db"]
+
+  # ----------------------------------------------------------------------------
+  # 3a. One-Shot Config Copy into Writable Stalwart Volume (Avoids :ro Crash)
+  # ----------------------------------------------------------------------------
+  stalwart-config-init:
+    image: ${POSTGRES_IMAGE:-postgres:16.6-alpine}
+    restart: "no"
+    volumes:
+      - quickstart_stalwart_data:/opt/stalwart
+      - ./deploy/quickstart/stalwart.quickstart.toml:/tmp/stalwart.quickstart.toml:ro
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        mkdir -p /opt/stalwart/etc /opt/stalwart/data
+        cp /tmp/stalwart.quickstart.toml /opt/stalwart/etc/config.toml
+        chmod 0644 /opt/stalwart/etc/config.toml
+
+  # ----------------------------------------------------------------------------
+  # 3b. Unmodified Official Stalwart Mail Server CE (GNU AGPLv3, Separate Process)
+  #     Local-only HTTP 8080 (JMAP / CalDAV / Management API / /healthz/live);
+  #     does NOT bind host ports 25/465/587/993 so local evaluation never conflicts.
+  # ----------------------------------------------------------------------------
+  stalwart-mail:
+    image: ${STALWART_IMAGE:-stalwartlabs/stalwart:v0.13.3}
+    restart: unless-stopped
+    depends_on:
+      stalwart-config-init:
+        condition: service_completed_successfully
+    networks:
+      - quickstart_internal
+    ports:
+      # Optional loopback-only access to Stalwart WebAdmin for local inspection
+      - "127.0.0.1:${STALWART_WEBADMIN_PORT:-18080}:8080"
+    volumes:
+      - quickstart_stalwart_data:/opt/stalwart
+    environment:
+      - STALWART_ADMIN_USER=${STALWART_ADMIN_USER:-admin}
+      - STALWART_ADMIN_PASSWORD=${STALWART_ADMIN_PASSWORD:?set STALWART_ADMIN_PASSWORD in .env.quickstart}
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 4 http://127.0.0.1:8080/healthz/live >/dev/null; elif command -v wget >/dev/null 2>&1; then wget -qO- --timeout=4 http://127.0.0.1:8080/healthz/live >/dev/null; elif command -v bash >/dev/null 2>&1; then bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080 && printf \"GET /healthz/live HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3 && head -n 1 <&3 | grep -q \"200\"'; else exit 1; fi",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # ----------------------------------------------------------------------------
+  # 4. One-Shot Idempotent Stalwart Domain & Demo Mailbox Bootstrap
+  # ----------------------------------------------------------------------------
+  stalwart-init:
+    image: torchlink-bff:quickstart
+    build:
+      context: .
+      dockerfile: apps/bff/Dockerfile
+    restart: "no"
+    depends_on:
+      stalwart-mail:
+        condition: service_healthy
+    networks:
+      - quickstart_internal
+    volumes:
+      - ./deploy/quickstart/init-quickstart.mjs:/app/deploy/quickstart/init-quickstart.mjs:ro
+    environment:
+      - STALWART_BASE_URL=http://stalwart-mail:8080
+      - STALWART_ADMIN_AUTH_HEADER=${STALWART_ADMIN_AUTH_HEADER:?set STALWART_ADMIN_AUTH_HEADER in .env.quickstart}
+      - STALWART_MAILBOX_PASSWORD=${STALWART_MAILBOX_PASSWORD:?set STALWART_MAILBOX_PASSWORD in .env.quickstart}
+      - QUICKSTART_BOT_DOMAIN=${QUICKSTART_BOT_DOMAIN:-bot.acme.example}
+    entrypoint: ["node", "/app/deploy/quickstart/init-quickstart.mjs"]
+    command: ["--mode=stalwart"]
+
+  # ----------------------------------------------------------------------------
+  # 5. TorchLink BFF Control Plane (Node.js 22 + Fastify)
+  # ----------------------------------------------------------------------------
+  torchlink-bff:
+    image: torchlink-bff:quickstart
+    build:
+      context: .
+      dockerfile: apps/bff/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      db-migrate:
+        condition: service_completed_successfully
+      stalwart-mail:
+        condition: service_healthy
+      stalwart-init:
+        condition: service_completed_successfully
+    networks:
+      - quickstart_internal
+    environment:
+      - NODE_ENV=production
+      - BFF_HOST=0.0.0.0
+      - BFF_PORT=8787
+      - DATABASE_URL=${DATABASE_URL:?set DATABASE_URL in .env.quickstart}
+      - STALWART_BASE_URL=http://stalwart-mail:8080
+      - STALWART_SERVICE_AUTH_HEADER=${STALWART_SERVICE_AUTH_HEADER:?set STALWART_SERVICE_AUTH_HEADER in .env.quickstart}
+      - STALWART_SERVICE_AUTH_BY_MAILBOX_JSON=${STALWART_SERVICE_AUTH_BY_MAILBOX_JSON:-}
+      - STALWART_ADMIN_AUTH_HEADER=${STALWART_ADMIN_AUTH_HEADER:?set STALWART_ADMIN_AUTH_HEADER in .env.quickstart}
+      - STALWART_TRUSTED_AUTHSERV_ID=${STALWART_TRUSTED_AUTHSERV_ID:-mx1.bot.acme.example}
+      - BFF_BOT_GATEWAY_SECRET=${BFF_BOT_GATEWAY_SECRET:?set BFF_BOT_GATEWAY_SECRET >= 32 chars}
+      - BFF_CERT_ENCRYPTION_KEY=${BFF_CERT_ENCRYPTION_KEY:?set BFF_CERT_ENCRYPTION_KEY >= 32 chars}
+      - BFF_COOKIE_SECURE=${BFF_COOKIE_SECURE:-false}
+      - BFF_ALLOWED_ORIGINS=${BFF_ALLOWED_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}
+      - BFF_AUTO_SEND_LOCKED_ON_BOOT=${BFF_AUTO_SEND_LOCKED_ON_BOOT:-false}
+      - BFF_DEFAULT_MAILBOX_DOMAIN=${BFF_DEFAULT_MAILBOX_DOMAIN:-bot.acme.example}
+    volumes:
+      - quickstart_handover_staging:/var/lib/torchlink/handovers
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/api/v1/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ----------------------------------------------------------------------------
+  # 6. TorchLink Standalone Web UI (Production Bundle + Nginx /api Reverse Proxy)
+  # ----------------------------------------------------------------------------
+  torchlink-web:
+    build:
+      context: .
+      dockerfile: apps/standalone-shell/Dockerfile
+      args:
+        VITE_TORCHLINK_GITHUB_URL: ${VITE_TORCHLINK_GITHUB_URL:-https://github.com/wintonxia-ai/TorchLink}
+    restart: unless-stopped
+    depends_on:
+      torchlink-bff:
+        condition: service_healthy
+    networks:
+      - quickstart_internal
+    ports:
+      - "${TORCHLINK_WEB_PORT:-8080}:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/api/v1/health >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10

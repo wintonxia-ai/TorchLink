@@ -1,0 +1,15 @@
+TorchLink
+Copyright 2026 TorchLink Contributors
+
+This product includes software developed by the TorchLink project
+(https://github.com/wintonxia-ai/TorchLink).
+
+All source code in this repository is licensed under the Apache License,
+Version 2.0 (see the LICENSE file).
+
+This repository does NOT include, embed, statically link, or distribute any
+source code or modified binaries of Stalwart Mail Server (GNU AGPLv3) or
+Roundcube Webmail (GNU GPLv3). Deployment orchestration templates in this
+repository reference unmodified upstream container images that execute in
+separate processes and communicate solely over standard network protocols
+(JMAP, CalDAV, SMTP/IMAP, and HTTP). See THIRD_PARTY_NOTICES.md for details.

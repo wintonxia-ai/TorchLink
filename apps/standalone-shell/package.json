@@ -1,0 +1,31 @@
+{
+  "name": "@torchlink/standalone-shell",
+  "version": "2.0.0",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wintonxia-ai/TorchLink.git",
+    "directory": "apps/standalone-shell"
+  },
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --mode mock",
+    "dev:http": "vite --mode production",
+    "build": "vite build --mode mock",
+    "build:prod": "vite build --mode production",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@radix-ui/react-popover": "^1.1.6",
+    "@tanstack/react-query": "^5.69.0",
+    "@torchlink/core-sdk": "workspace:*",
+    "@torchlink/http-adapter": "workspace:*",
+    "@torchlink/mock-adapter": "workspace:*",
+    "@torchlink/views": "workspace:*",
+    "lucide-react": "^0.483.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  }
+}

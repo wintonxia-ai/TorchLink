@@ -1,0 +1,156 @@
+# ==============================================================================
+# Zone-B Backup MX (DNS MX Priority 20) + Local Outage Readable Duty Replica
+# Target Kernel: Unmodified stalwartlabs/stalwart:v0.13.3
+#
+# Deployment & Verification Notice (Pre-Production Verification Notice):
+# - Copy this template to ./config.toml and inject all %{env:...}% secrets from
+#   Zone-B's independent Secrets Vault (ZERO dependency on Zone-A DB, BFF, or Torchling).
+# - Stalwart v0.13.3 expression syntax, listener-scoped Sieve bindings, and 3-way
+#   queue strategy below MUST be live-verified against the pinned container during
+#   staging drills before any public launch.
+# - STRICT SINGLE-ACTIVE AUTO-SEND LOCK: No Bot accounts, no BFF, no automated sender!
+# ==============================================================================
+
+[server]
+hostname = "mx2.bot.entity.company.example"
+max-connections = 512
+
+[server.listener.smtp]
+bind = ["[::]:25"]
+protocol = "smtp"
+
+# Internal-only IMAPS 993 for Zone-B Roundcube break-glass reading (ZERO dependency on Zone-A mx1)
+[server.listener.imaps]
+bind = ["0.0.0.0:993"]
+protocol = "imap"
+tls.implicit = true
+
+# Internal-only Submission 587 for Zone-B Roundcube manual replies -> enforced by
+# `zone-b-enforce-role-sender` before forwarding to Customer-Owned Compliant SmartHost
+[server.listener.submission]
+bind = ["0.0.0.0:587"]
+protocol = "smtp"
+
+# Container-internal Management HTTP API (exposed ONLY via Zone-B host loopback
+# 127.0.0.1:18080:8080 for local queue inspection; NEVER exposed on public interfaces)
+[server.listener."management"]
+bind = ["0.0.0.0:8080"]
+protocol = "http"
+
+[certificate.default]
+cert = "%{file:/etc/stalwart/certs/fullchain.pem}%"
+private-key = "%{file:/etc/stalwart/certs/privkey.pem}%"
+default = true
+
+# ------------------------------------------------------------------------------
+# 1. Zone-B Independent Local Auth Directory & Isolated Duty Mirror Account
+#    - Placed strictly in isolated local domain `duty-escape@zone-b.local`
+#    - CRITICAL: NEVER assign `procurement@bot.entity.company.example` as an alias
+#      on `duty-escape`, so inbound business mail is NEVER hijacked locally and
+#      always stays queued for store-and-forward flush back to Zone-A `mx1`!
+# ------------------------------------------------------------------------------
+[storage]
+data = "rocksdb"
+fts = "rocksdb"
+blob = "rocksdb"
+lookup = "rocksdb"
+directory = "zone-b-duty-directory"
+
+[store.rocksdb]
+type = "rocksdb"
+path = "/opt/stalwart/queue-data"
+compression = "lz4"
+
+[directory."zone-b-duty-directory"]
+type = "memory"
+
+[[directory."zone-b-duty-directory".principals]]
+class = "individual"
+name = "duty-escape"
+secret = "%{env:ZONE_B_DUTY_IMAP_PASSWORD}%"
+description = "Zone-B Independent Break-Glass Duty Mirror Mailbox (Audit-Logged, No Zone-A Dep)"
+email = ["duty-escape@zone-b.local"]
+
+# ------------------------------------------------------------------------------
+# 2. Listener-Scoped SMTP Policies & RFC 5228 Sieve Triggers
+#    - [session.rcpt]: allow inbound MX for bot subdomain AND authenticated submission
+#    - [session.mail]: enforce authorized role From ONLY on `submission` (587),
+#      NEVER rejecting external supplier MAIL FROM on port 25!
+#    - [session.data]: trigger `zone-b-outage-copy` ONLY on `smtp` (25) inbound MX
+# ------------------------------------------------------------------------------
+[session.rcpt]
+relay = "!is_empty(authenticated_as) || rcpt_domain == 'bot.entity.company.example'"
+
+[session.mail]
+script = [
+  { if = "listener == 'submission'", then = "'zone-b-enforce-role-sender'" },
+  { else = false },
+]
+
+[session.data]
+script = [
+  { if = "listener == 'smtp'", then = "'zone-b-outage-copy'" },
+  { else = false },
+]
+
+# RFC 5228 compliant inbound copy: redirects a copy to isolated `duty-escape@zone-b.local`
+# while keeping the original recipient envelope queued for Zone-A `mx1` flush.
+[sieve.trusted.scripts."zone-b-outage-copy"]
+contents = """
+require ["envelope", "copy"];
+if envelope :domain :is "to" "bot.entity.company.example" {
+  redirect :copy "duty-escape@zone-b.local";
+}
+keep;
+"""
+
+# Enforces authorized role From address on authenticated Zone-B submission (587)
+[sieve.trusted.scripts."zone-b-enforce-role-sender"]
+contents = """
+require ["envelope", "reject"];
+if not envelope :is "from" ["procurement@bot.entity.company.example"] {
+  reject "Zone-B break-glass outbound restricted strictly to authorized role address procurement@bot.entity.company.example";
+}
+"""
+
+# ------------------------------------------------------------------------------
+# 3. Outbound Routes & Strict 3-Way Queue Strategy
+#    1) `rcpt == 'duty-escape@zone-b.local'` -> `'local'` (15-min readable copy)
+#    2) `rcpt_domain == 'bot.entity.company.example'` -> `'forward-to-zone-a-primary'`
+#    3) `!is_empty(authenticated_as)` -> `'customer-smarthost'` (30-min manual reply)
+# ------------------------------------------------------------------------------
+[queue.route."forward-to-zone-a-primary"]
+type = "relay"
+address = "mx1.bot.entity.company.example"
+port = 25
+protocol = "smtp"
+tls.implicit = false
+tls.starttls = "require"
+
+[queue.route."customer-smarthost"]
+type = "relay"
+address = "%{env:SMARTHOST_HOST}%"
+port = 587
+protocol = "smtp"
+tls.implicit = false
+tls.starttls = "require"
+tls.allow-invalid-certs = false
+# Independent Zone-B SmartHost credentials sourced strictly from Zone-B Vault
+auth.username = "%{env:ZONE_B_SMARTHOST_USERNAME}%"
+auth.secret = "%{env:ZONE_B_SMARTHOST_PASSWORD}%"
+
+[queue.strategy]
+route = [
+  { if = "rcpt == 'duty-escape@zone-b.local'", then = "'local'" },
+  { if = "rcpt_domain == 'bot.entity.company.example'", then = "'forward-to-zone-a-primary'" },
+  { if = "!is_empty(authenticated_as)", then = "'customer-smarthost'" },
+  { else = "'reject'" },
+]
+
+[queue.schedule."default"]
+retry = ["2m", "5m", "10m", "15m", "30m", "1h", "2h"]
+expire = "5d"
+
+[authentication.fallback-admin]
+user = "%{env:STALWART_ADMIN_USER}%"
+secret = "%{env:STALWART_ADMIN_PASSWORD}%"

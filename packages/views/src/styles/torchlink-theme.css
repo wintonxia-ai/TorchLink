@@ -1,0 +1,218 @@
+/* TorchLink Scoped Embed Theme (Torchling Design System 3.0 - Scheme A)
+ * HARD INVARIANT:
+ * - Strictly zero root-level or global html/body/wildcard selectors.
+ * - All Design System 3.0 tokens, transitions, scrollbars, and form overrides are strictly scoped
+ *   inside .torchlink-mount-root so Torchling host CSS is NEVER polluted.
+ * - Specificity (0,3,0) on .torchlink-mount-root[data-torchling-theme='v3'][data-theme='...']
+ *   prevents legacy host [data-theme='dark'] / [data-theme='light'] rules from clobbering
+ *   Design System 3.0 tokens on mount roots and Radix Dialog portals.
+ */
+
+.torchlink-mount-root,
+.torchlink-mount-root[data-torchling-theme='v3'],
+.torchlink-mount-root[data-torchling-theme='v3'][data-theme='light'] {
+  color-scheme: light;
+  /* Scheme A Light tokens (Pure Warm White 3-Layer + Warm Amber CTA, WCAG >= 4.5:1) */
+  --canvas: #faf9f7;
+  --background: #faf9f7;
+  --sidebar: #f2f0ec;
+  --muted: #f2f0ec;
+  --card: #ffffff;
+  --dialog: #ffffff;
+  --popover: #ffffff;
+  --secondary: #e8e6e1;
+  --secondary-foreground: #18181b;
+  --accent: #e8e6e1;
+  --accent-foreground: #18181b;
+  --foreground: #18181b;
+  --sidebar-foreground: #18181b;
+  --muted-foreground: #52525b;
+  --faint-foreground: #5e5a53;
+  --primary: #b45309;
+  --action-fill: #b45309;
+  --focus-accent: #d97706;
+  --ring: #b45309;
+  --primary-hover: #92400e;
+  --primary-foreground: #ffffff;
+  --sidebar-accent: #d977061a;
+  --sidebar-accent-foreground: #92400e;
+  --border: #0f172a12;
+  --sidebar-border: #0f172a12;
+  --input: #0f172a24;
+  --link: #b45309;
+  --tone-gold: #b45309;
+  --tone-jade: #047857;
+  --tone-sky: #1d4ed8;
+  --tone-violet: #6d28d9;
+  --destructive: #b91c1c;
+  --destructive-fill: #dc2626;
+  --destructive-foreground: #ffffff;
+  --success: #047857;
+  --working-dot: #059669;
+  --warning: #b45309;
+  --unread: #d97706;
+  --overlay: rgba(15, 23, 42, 0.30);
+
+  /* Derived surface tints & typography (Light default) */
+  --primary-soft: rgba(217, 119, 6, 0.11);
+  --primary-border: rgba(180, 83, 9, 0.24);
+  --info-bg: rgba(29, 78, 216, 0.08);
+  --info-border: rgba(29, 78, 216, 0.2);
+  --info-fg: #1e40af;
+  --success-bg: rgba(4, 120, 87, 0.09);
+  --success-border: rgba(4, 120, 87, 0.22);
+  --success-fg: #065f46;
+  --warning-bg: rgba(180, 83, 9, 0.1);
+  --warning-border: rgba(180, 83, 9, 0.24);
+  --warning-fg: #92400e;
+  --destructive-bg: rgba(185, 28, 28, 0.08);
+  --destructive-border: rgba(185, 28, 28, 0.22);
+  --destructive-fg: #991b1b;
+  --jade-bg: rgba(4, 120, 87, 0.09);
+  --jade-border: rgba(4, 120, 87, 0.22);
+  --jade-fg: #065f46;
+  --violet-bg: rgba(109, 40, 217, 0.09);
+  --violet-border: rgba(109, 40, 217, 0.22);
+  --violet-fg: #6d28d9;
+  --gold-bg: rgba(180, 83, 9, 0.1);
+  --gold-border: rgba(180, 83, 9, 0.24);
+  --gold-fg: #92400e;
+  --shadow-card: 0 1px 3px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.03);
+  --shadow-popover: 0 12px 30px rgba(15, 23, 42, 0.12);
+  --scrollbar-thumb: rgba(15, 23, 42, 0.16);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.3);
+  --torchlink-font-sans: 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans SC', 'Microsoft YaHei',
+    -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+
+  font-family: var(--torchlink-font-sans);
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--foreground);
+}
+
+.torchlink-mount-root[data-theme='dark'],
+.torchlink-mount-root[data-torchling-theme='v3'][data-theme='dark'] {
+  color-scheme: dark;
+  /* Scheme A Dark tokens (Deep Charcoal Ink #1B1F27 + Warm Amber CTA #F59E0B, WCAG >= 4.5:1) */
+  --canvas: #0f1115;
+  --background: #0f1115;
+  --sidebar: #14171c;
+  --muted: #14171c;
+  --card: #1b1f27;
+  --dialog: #1b1f27;
+  --popover: #1b1f27;
+  --secondary: #232833;
+  --secondary-foreground: #f3f4f6;
+  --accent: #232833;
+  --accent-foreground: #f3f4f6;
+  --foreground: #f3f4f6;
+  --sidebar-foreground: #f3f4f6;
+  --muted-foreground: #9ca3af;
+  --faint-foreground: #9099a9;
+  --primary: #f59e0b;
+  --action-fill: #f59e0b;
+  --focus-accent: #f59e0b;
+  --ring: #f59e0b;
+  --primary-hover: #fbbf24;
+  --primary-foreground: #0f1115;
+  --sidebar-accent: #f59e0b1f;
+  --sidebar-accent-foreground: #fbbf24;
+  --border: #ffffff0f;
+  --sidebar-border: #ffffff0f;
+  --input: #ffffff1a;
+  --link: #fbbf24;
+  --tone-gold: #f59e0b;
+  --tone-jade: #34d399;
+  --tone-sky: #60a5fa;
+  --tone-violet: #a78bfa;
+  --destructive: #f87171;
+  --destructive-fill: #dc2626;
+  --destructive-foreground: #ffffff;
+  --success: #34d399;
+  --working-dot: #10b981;
+  --warning: #fbbf24;
+  --unread: #f59e0b;
+  --overlay: rgba(5, 6, 9, 0.66);
+
+  /* Derived surface tints (Scheme A Dark) */
+  --primary-soft: rgba(245, 158, 11, 0.14);
+  --primary-border: rgba(245, 158, 11, 0.28);
+  --info-bg: rgba(96, 165, 250, 0.12);
+  --info-border: rgba(96, 165, 250, 0.24);
+  --info-fg: #93c5fd;
+  --success-bg: rgba(52, 211, 153, 0.12);
+  --success-border: rgba(52, 211, 153, 0.24);
+  --success-fg: #6ee7b7;
+  --warning-bg: rgba(251, 191, 36, 0.13);
+  --warning-border: rgba(251, 191, 36, 0.26);
+  --warning-fg: #fcd34d;
+  --destructive-bg: rgba(248, 113, 113, 0.13);
+  --destructive-border: rgba(248, 113, 113, 0.26);
+  --destructive-fg: #fca5a5;
+  --jade-bg: rgba(52, 211, 153, 0.12);
+  --jade-border: rgba(52, 211, 153, 0.24);
+  --jade-fg: #6ee7b7;
+  --violet-bg: rgba(167, 139, 250, 0.12);
+  --violet-border: rgba(167, 139, 250, 0.24);
+  --violet-fg: #c4b5fd;
+  --gold-bg: rgba(245, 158, 11, 0.14);
+  --gold-border: rgba(245, 158, 11, 0.28);
+  --gold-fg: #fbbf24;
+  --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.32), 0 0 0 1px rgba(255, 255, 255, 0.04);
+  --shadow-popover: 0 16px 36px rgba(0, 0, 0, 0.55);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.14);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.26);
+}
+
+/* Scoped interactive transitions (strictly inside .torchlink-mount-root) */
+.torchlink-mount-root :where(a, button, input, select, textarea, [role='button']) {
+  transition-property: color, background-color, border-color, box-shadow;
+  transition-duration: 150ms;
+  transition-timing-function: ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .torchlink-mount-root :where(a, button, input, select, textarea, [role='button']) {
+    transition-duration: 0.001ms !important;
+    animation-duration: 0.001ms !important;
+  }
+}
+
+/* Scoped thin 6px transparent-track scrollbars */
+.torchlink-mount-root,
+.torchlink-mount-root :where(div, main, aside, section, nav, ul, ol) {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+.torchlink-mount-root::-webkit-scrollbar,
+.torchlink-mount-root :where(div, main, aside, section, nav, ul, ol)::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.torchlink-mount-root::-webkit-scrollbar-track,
+.torchlink-mount-root :where(div, main, aside, section, nav, ul, ol)::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.torchlink-mount-root::-webkit-scrollbar-thumb,
+.torchlink-mount-root :where(div, main, aside, section, nav, ul, ol)::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+  border-radius: 9999px;
+}
+
+.torchlink-mount-root::-webkit-scrollbar-thumb:hover,
+.torchlink-mount-root :where(div, main, aside, section, nav, ul, ol)::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
+
+/* Scoped native form control legibility */
+.torchlink-mount-root select option {
+  background-color: var(--popover);
+  color: var(--foreground);
+}
+
+.torchlink-mount-root input[type='checkbox'] {
+  accent-color: var(--primary);
+}

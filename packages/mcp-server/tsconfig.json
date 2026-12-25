@@ -1,0 +1,11 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "lib": ["ES2022"],
+    "paths": {
+      "@torchlink/bff": ["../../apps/bff/src/index.ts"]
+    }
+  },
+  "include": ["src", "tests"]
+}
