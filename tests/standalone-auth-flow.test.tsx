@@ -259,7 +259,7 @@ describe('独立版 HTTP 模式登录/登出闭环与内存态 CSRF 透传', () 
 
     // 1. 收到 401_UNAUTHENTICATED 后渲染干净登录表单（输入框默认为空、无硬编码凭据）
     expect(
-      await screen.findByRole('heading', { name: '登录 TorchLink 炬联工作区' }),
+      await screen.findByRole('heading', { name: '登录 TorchLink 炬联' }),
     ).toBeInTheDocument();
     const usernameInput = screen.getByLabelText('用户名') as HTMLInputElement;
     const passwordInput = screen.getByLabelText('密码') as HTMLInputElement;
@@ -292,7 +292,7 @@ describe('独立版 HTTP 模式登录/登出闭环与内存态 CSRF 透传', () 
       expect(screen.getByText('TorchLink 炬联')).toBeInTheDocument();
     });
     expect(
-      screen.queryByRole('heading', { name: '登录 TorchLink 炬联工作区' }),
+      screen.queryByRole('heading', { name: '登录 TorchLink 炬联' }),
     ).not.toBeInTheDocument();
 
     // 4. 右上角账号弹出菜单点击“退出登录” -> 携带 CSRF 调 logout 并回到登录表单
@@ -300,7 +300,7 @@ describe('独立版 HTTP 模式登录/登出闭环与内存态 CSRF 透传', () 
     await user.click(await screen.findByRole('button', { name: '退出登录' }));
 
     expect(
-      await screen.findByRole('heading', { name: '登录 TorchLink 炬联工作区' }),
+      await screen.findByRole('heading', { name: '登录 TorchLink 炬联' }),
     ).toBeInTheDocument();
     expect(logoutCsrfSeen).toBe('csrf-ui-session-token-01');
     expect(logoutClientSeen).toBe(TORCHLINK_STANDALONE_CLIENT_HEADER);
@@ -345,7 +345,7 @@ describe('独立版 HTTP 模式登录/登出闭环与内存态 CSRF 透传', () 
 
     expect(logoutCalled).toBe(true);
     expect(
-      await screen.findByRole('heading', { name: '登录 TorchLink 炬联工作区' }),
+      await screen.findByRole('heading', { name: '登录 TorchLink 炬联' }),
     ).toBeInTheDocument();
   });
 

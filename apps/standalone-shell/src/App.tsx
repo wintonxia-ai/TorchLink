@@ -45,12 +45,13 @@ import {
   type ResolvedThemeMode,
 } from './theme';
 import {
+  isSafeTorchLinkGitHubUrl,
   resolveTorchlinkPublicGithubUrl,
   StandaloneLoginPage,
 } from './components/StandaloneLoginPage';
 import './styles/standalone-theme.css';
 
-export { resolveTorchlinkPublicGithubUrl };
+export { isSafeTorchLinkGitHubUrl, resolveTorchlinkPublicGithubUrl };
 
 export interface StandaloneShellAppProps {
   adapter: DataAdapter;
