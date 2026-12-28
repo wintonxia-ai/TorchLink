@@ -1,0 +1,53 @@
+name: Bug Report
+description: Report a bug in TorchLink Web UI, BFF Control Plane, MCP Server, or Docker Quickstart
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug!
+        **Security issues:** Please do not file public issues for security vulnerabilities — see `SECURITY.md` instead.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Component
+      options:
+        - apps/bff (Zero-Trust Control Plane / Bot Gateway)
+        - apps/standalone-shell / packages/views (Web UI)
+        - packages/mcp-server (19-Tool MCP Server)
+        - packages/torchling-mount (Torchling Pure-React Mount)
+        - deploy / docker-compose.quickstart.yml
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear summary of the bug and what you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Run '...'
+        2. Send request / click '...'
+        3. Observe error '...'
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs or Screenshots
+      description: Please sanitize all tokens (`tlbot_*`), passwords, private IPs, and real email bodies before posting.
+      render: text
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "e.g. Node 22.14, Docker 27.x, Ubuntu 24.04 / Windows 11, commit SHA"
+    validations:
+      required: true

@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Disclosure
+    url: https://github.com/wintonxia-ai/TorchLink/blob/main/SECURITY.md
+    about: Report security vulnerabilities privately following SECURITY.md instead of opening a public issue.
+  - name: TorchLink Product Documentation
+    url: https://www.torchling.com/docs/torchlink.html
+    about: Read architecture guides, deployment docs, and Torchling integration instructions.
+  - name: Torchling 3.0 Ecosystem Repository
+    url: https://github.com/wintonxia-ai/Torchling-powered-by-Rakazo-Apache-2.0-
+    about: Issues related to the Torchling 3.0 host platform rather than TorchLink itself.
