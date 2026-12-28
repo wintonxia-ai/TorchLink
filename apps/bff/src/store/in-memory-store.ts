@@ -3039,4 +3039,111 @@ export class InMemoryTransactionalStore implements BffStore {
 
     return { updated: true, reason: 'updated', invitation: clone(target) };
   }
+
+  async listCalendarInvitationsByOrganizer(
+    scope: IsolationScope,
+    organizerEmail: string,
+    options?: {
+      status?: CalendarInvitationStatus;
+      fromIso?: string;
+      toIso?: string;
+      limit?: number;
+      offset?: number;
+      latestOnly?: boolean;
+    },
+  ): Promise<{ items: CalendarInvitationEntity[]; total: number }> {
+    const normalizedOrganizer = organizerEmail.trim().toLowerCase();
+    if (!normalizedOrganizer) {
+      return { items: [], total: 0 };
+    }
+    const fromMs = options?.fromIso ? Date.parse(options.fromIso) : undefined;
+    const toMs = options?.toIso ? Date.parse(options.toIso) : undefined;
+    const hasTimeWindow =
+      fromMs !== undefined &&
+      toMs !== undefined &&
+      Number.isFinite(fromMs) &&
+      Number.isFinite(toMs);
+    const useLatestOnly = options?.latestOnly !== false && options?.status !== 'failed';
+
+    // Step 1 (P1-1): Scope by (tenantId, legalEntityId, projectId, organizerEmail).
+    // When useLatestOnly is true, deduplicate by icalUid (highest sequence, then latest updatedAt) BEFORE applying time-window/status filters
+    // so rescheduled/cancelled invitations NEVER leave ghost events at their old time slots!
+    let candidates: CalendarInvitationEntity[];
+    if (useLatestOnly) {
+      const latestByUid = new Map<string, CalendarInvitationEntity>();
+      for (const inv of this.calendarInvitations.values()) {
+        if (
+          inv.tenantId !== scope.tenantId ||
+          inv.legalEntityId !== scope.legalEntityId ||
+          inv.projectId !== scope.projectId ||
+          inv.organizerEmail.trim().toLowerCase() !== normalizedOrganizer ||
+          inv.status === 'failed'
+        ) {
+          continue;
+        }
+        const prev = latestByUid.get(inv.icalUid);
+        if (
+          !prev ||
+          inv.sequence > prev.sequence ||
+          (inv.sequence === prev.sequence && inv.updatedAt > prev.updatedAt) ||
+          (inv.sequence === prev.sequence &&
+            inv.updatedAt === prev.updatedAt &&
+            inv.invitationId > prev.invitationId)
+        ) {
+          latestByUid.set(inv.icalUid, inv);
+        }
+      }
+      candidates = Array.from(latestByUid.values());
+    } else {
+      candidates = [];
+      for (const inv of this.calendarInvitations.values()) {
+        if (
+          inv.tenantId === scope.tenantId &&
+          inv.legalEntityId === scope.legalEntityId &&
+          inv.projectId === scope.projectId &&
+          inv.organizerEmail.trim().toLowerCase() === normalizedOrganizer
+        ) {
+          candidates.push(inv);
+        }
+      }
+    }
+
+    // Step 2: Apply outer status and time-window filters on the deduplicated candidate set
+    const matched = candidates.filter((inv) => {
+      if (options?.status && inv.status !== options.status) {
+        return false;
+      }
+      if (hasTimeWindow) {
+        const invStartMs = Date.parse(inv.startIso);
+        const invEndMs = Date.parse(inv.endIso);
+        if (!Number.isFinite(invStartMs) || !Number.isFinite(invEndMs)) return false;
+        if (!(invEndMs > fromMs! && invStartMs < toMs!)) return false;
+      }
+      return true;
+    });
+
+    if (hasTimeWindow) {
+      matched.sort((a, b) => {
+        const startDiff = Date.parse(a.startIso) - Date.parse(b.startIso);
+        if (startDiff !== 0) return startDiff;
+        const updDiff = b.updatedAt.localeCompare(a.updatedAt);
+        if (updDiff !== 0) return updDiff;
+        return b.invitationId.localeCompare(a.invitationId);
+      });
+    } else {
+      matched.sort((a, b) => {
+        const cmp = b.createdAt.localeCompare(a.createdAt);
+        if (cmp !== 0) return cmp;
+        return b.invitationId.localeCompare(a.invitationId);
+      });
+    }
+
+    const total = matched.length;
+    const offset = Math.max(0, options?.offset ?? 0);
+    const limit = Math.max(1, Math.min(1000, options?.limit ?? 20));
+    return {
+      items: matched.slice(offset, offset + limit).map((inv) => clone(inv)),
+      total,
+    };
+  }
 }

@@ -318,11 +318,17 @@ export class TorchLinkGatewayClient {
                   ? '附件或请求体积超限（413）：'
                   : res.status === 422
                     ? '业务规则拦截（422）：'
-                    : `网关请求失败（HTTP ${res.status}）：`;
+                    : res.status === 423
+                      ? '自动外发锁拦截（423）：'
+                      : `网关请求失败（HTTP ${res.status}）：`;
       throw new GatewayHttpError(
         `${prefix}${safeMsg}`,
         res.status,
-        typeof payload.blockedBy === 'string' ? payload.blockedBy : undefined,
+        typeof payload.blockedBy === 'string'
+          ? payload.blockedBy
+          : typeof payload.reason === 'string'
+            ? payload.reason
+            : undefined,
         typeof payload.code === 'string' ? payload.code : undefined,
       );
     }

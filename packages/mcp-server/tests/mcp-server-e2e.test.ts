@@ -348,7 +348,7 @@ describe('TorchLink V2.9: @torchlink/mcp-server Real Stdio Subprocess End-to-End
       // Only ping added 1 response line after initialize
       expect(mcp.rawStdoutLines.length).toBe(countBeforeNotify + 1);
 
-      // 3. tools/list -> all 13 standard V2.21 tools
+      // 3. tools/list -> all 19 standard V2.22 tools
       const toolsRes = await mcp.request('tools/list');
       const tools = (toolsRes.result?.tools as Array<{ name: string }>) ?? [];
       expect(tools.map((t) => t.name)).toEqual([
@@ -365,6 +365,12 @@ describe('TorchLink V2.9: @torchlink/mcp-server Real Stdio Subprocess End-to-End
         'torchlink_list_contacts',
         'torchlink_mailbox_health',
         'torchlink_internal_forward',
+        'torchlink_list_calendar_events',
+        'torchlink_query_free_busy',
+        'torchlink_preview_calendar_invitation',
+        'torchlink_confirm_calendar_invitation',
+        'torchlink_list_calendar_invitations',
+        'torchlink_get_calendar_invitation',
       ]);
 
       // 4. torchlink_whoami
@@ -1376,9 +1382,9 @@ describe('TorchLink V2.20: @torchlink/mcp-server torchlink_download_attachment E
         });
         mcp.notify('notifications/initialized');
 
-        // 1. tools/list has all 13 tools
+        // 1. tools/list has all 19 tools
         const listTools = await mcp.request('tools/list');
-        expect((listTools.result?.tools as unknown[]).length).toBe(13);
+        expect((listTools.result?.tools as unknown[]).length).toBe(19);
 
         // 2. torchlink_list_threads with offset pagination
         const page1Res = await mcp.request('tools/call', {
@@ -1618,6 +1624,417 @@ describe('TorchLink V2.20: @torchlink/mcp-server torchlink_download_attachment E
     } finally {
       await v221App.close();
       fs.rmSync(v221Dir, { recursive: true, force: true });
+    }
+  });
+
+  it('V2.22 real stdio MCP E2E: exposes all 19 tools and closes list_calendar_events -> query_free_busy -> preview -> confirm -> inbound RSVP get_calendar_invitation -> list_calendar_invitations -> update -> cancel', async () => {
+    const v222Scope = {
+      tenantId: 'tnt_mcp_v222',
+      legalEntityId: 'le_mcp_v222',
+      projectId: 'proj_mcp_v222',
+    };
+    const v222Store = new InMemoryTransactionalStore();
+    const v222Kernel = new InMemoryStalwartAdapter();
+    const { app: v222App } = await createBffServer({
+      store: v222Store,
+      kernel: v222Kernel,
+      security: { hostAssertionSecret: TEST_HS256_SECRET },
+    });
+    const v222Address = await v222App.listen({ port: 0, host: '127.0.0.1' });
+    const v222Dir = fs.mkdtempSync(path.join(os.tmpdir(), 'torchlink-mcp-v222-'));
+
+    try {
+      const cRes = await fetch(`${v222Address}/api/v1/bots`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-torchlink-host-assertion': makeHostToken(v222Scope),
+        },
+        body: JSON.stringify({
+          name: '日程管家官',
+          role: '日程协同',
+          mailbox: 'calendar-bot@company.example',
+        }),
+      });
+      expect(cRes.status).toBe(200);
+      const { id: botId } = (await cRes.json()) as { id: string };
+      expect(
+        (
+          await fetch(`${v222Address}/api/v1/bots/${botId}/approve`, {
+            method: 'POST',
+            headers: { 'x-torchlink-host-assertion': makeHostToken(v222Scope) },
+          })
+        ).status,
+      ).toBe(200);
+      const issueRes = await fetch(`${v222Address}/api/v1/bots/${botId}/gateway-token/issue`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-torchlink-host-assertion': makeHostToken(v222Scope),
+        },
+        body: JSON.stringify({ label: 'v222-calendar-e2e' }),
+      });
+      expect(issueRes.status).toBe(200);
+      const { gatewayToken } = (await issueRes.json()) as { gatewayToken: string };
+
+      const cfgPath = path.join(v222Dir, 'v222-cfg.json');
+      fs.writeFileSync(
+        cfgPath,
+        JSON.stringify({ bffUrl: v222Address, botCredential: gatewayToken, timeoutMs: 10_000 }),
+        'utf8',
+      );
+
+      const mcp = new StdioMcpTestClient(cfgPath);
+      try {
+        await mcp.request('initialize', {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'v222-e2e', version: '1.0.0' },
+        });
+        mcp.notify('notifications/initialized');
+
+        // 1. tools/list has all 19 tools
+        const toolsRes = await mcp.request('tools/list');
+        const toolNames = ((toolsRes.result?.tools as Array<{ name: string }>) ?? []).map(
+          (t) => t.name,
+        );
+        expect(toolNames).toHaveLength(19);
+        expect(toolNames).toContain('torchlink_list_calendar_events');
+        expect(toolNames).toContain('torchlink_query_free_busy');
+        expect(toolNames).toContain('torchlink_preview_calendar_invitation');
+        expect(toolNames).toContain('torchlink_confirm_calendar_invitation');
+        expect(toolNames).toContain('torchlink_list_calendar_invitations');
+        expect(toolNames).toContain('torchlink_get_calendar_invitation');
+
+        // 2. preview_calendar_invitation (create)
+        const prevRes = await mcp.request('tools/call', {
+          name: 'torchlink_preview_calendar_invitation',
+          arguments: {
+            mode: 'create',
+            title: 'MCP V2.22 批量邀约测试',
+            startIso: '2027-02-10T02:00:00.000Z',
+            endIso: '2027-02-10T03:00:00.000Z',
+            timeZone: 'Asia/Shanghai',
+            location: '线上会议室 B',
+            description: '验证 stdio MCP 全闭环',
+            attendees: [
+              { email: 'ext-one@partner-a.example', name: '外部嘉宾一' },
+              { email: 'ext-two@partner-b.example', name: '外部嘉宾二', optional: true },
+            ],
+          },
+        });
+        expect(prevRes.result?.isError).not.toBe(true);
+        const prev = JSON.parse(
+          (prevRes.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as {
+          icalUid: string;
+          sequence: number;
+          previewDigest: string;
+          externalAttendeeCount: number;
+        };
+        expect(prev.sequence).toBe(0);
+        expect(prev.externalAttendeeCount).toBe(2);
+
+        // 3. confirm_calendar_invitation with tampered title -> isError=true (409)
+        const tamperRes = await mcp.request('tools/call', {
+          name: 'torchlink_confirm_calendar_invitation',
+          arguments: {
+            idempotencyKey: 'mcp-v222-create-001',
+            previewDigest: prev.previewDigest,
+            mode: 'create',
+            icalUid: prev.icalUid,
+            sequence: prev.sequence,
+            title: '被篡改的标题',
+            startIso: '2027-02-10T02:00:00.000Z',
+            endIso: '2027-02-10T03:00:00.000Z',
+            timeZone: 'Asia/Shanghai',
+            location: '线上会议室 B',
+            description: '验证 stdio MCP 全闭环',
+            attendees: [
+              { email: 'ext-one@partner-a.example', name: '外部嘉宾一' },
+              { email: 'ext-two@partner-b.example', name: '外部嘉宾二', optional: true },
+            ],
+          },
+        });
+        expect(tamperRes.result?.isError).toBe(true);
+        const tamperErr = JSON.parse(
+          (tamperRes.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as { statusCode: number; blockedBy: string };
+        expect(tamperErr.statusCode).toBe(409);
+        expect(tamperErr.blockedBy).toBe('preview_digest_mismatch');
+
+        // 4. confirm_calendar_invitation with valid payload -> 200 & external isolated .ics
+        const confirmRes = await mcp.request('tools/call', {
+          name: 'torchlink_confirm_calendar_invitation',
+          arguments: {
+            idempotencyKey: 'mcp-v222-create-001',
+            previewDigest: prev.previewDigest,
+            mode: 'create',
+            icalUid: prev.icalUid,
+            sequence: prev.sequence,
+            title: 'MCP V2.22 批量邀约测试',
+            startIso: '2027-02-10T02:00:00.000Z',
+            endIso: '2027-02-10T03:00:00.000Z',
+            timeZone: 'Asia/Shanghai',
+            location: '线上会议室 B',
+            description: '验证 stdio MCP 全闭环',
+            attendees: [
+              { email: 'ext-one@partner-a.example', name: '外部嘉宾一' },
+              { email: 'ext-two@partner-b.example', name: '外部嘉宾二', optional: true },
+            ],
+          },
+        });
+        expect(confirmRes.result?.isError).not.toBe(true);
+        const created = JSON.parse(
+          (confirmRes.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as { invitationId: string; status: string; icalUid: string };
+        expect(created.status).toBe('sent');
+
+        const sentEmails = v222Kernel.getSentEmails();
+        expect(sentEmails).toHaveLength(2);
+        expect(sentEmails[0]!.calendarPart?.icsContent).not.toContain('ext-two@partner-b.example');
+        expect(sentEmails[1]!.calendarPart?.icsContent).not.toContain('ext-one@partner-a.example');
+
+        // 5. list_calendar_events & query_free_busy see the newly confirmed invitation as real event & busy block
+        const listEvRes = await mcp.request('tools/call', {
+          name: 'torchlink_list_calendar_events',
+          arguments: {
+            fromIso: '2027-02-10T00:00:00.000Z',
+            toIso: '2027-02-10T10:00:00.000Z',
+          },
+        });
+        expect(listEvRes.result?.isError).not.toBe(true);
+        const listEv = JSON.parse(
+          (listEvRes.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as { count: number; events: Array<{ invitationId?: string }> };
+        expect(listEv.count).toBe(1);
+        expect(listEv.events[0]!.invitationId).toBe(created.invitationId);
+
+        const fbRes = await mcp.request('tools/call', {
+          name: 'torchlink_query_free_busy',
+          arguments: {
+            fromIso: '2027-02-10T01:00:00.000Z',
+            toIso: '2027-02-10T06:00:00.000Z',
+            durationMinutes: 60,
+            timeZone: 'Asia/Shanghai',
+          },
+        });
+        expect(fbRes.result?.isError).not.toBe(true);
+        const fb = JSON.parse(
+          (fbRes.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as {
+          busyBlocks: Array<{ startIso: string; endIso: string }>;
+          suggestedSlots: Array<{ startTime: string }>;
+        };
+        expect(fb.busyBlocks).toHaveLength(1);
+        expect(fb.busyBlocks[0]!.startIso).toBe('2027-02-10T02:00:00.000Z');
+        expect(fb.suggestedSlots.some((s) => s.startTime === '10:00')).toBe(false);
+        expect(fb.suggestedSlots.some((s) => s.startTime === '09:00')).toBe(true);
+
+        // 6. Inject inbound METHOD:REPLY (ACCEPTED) & call torchlink_get_calendar_invitation(syncReplies=true)
+        v222Kernel.receiveInboundExternalEmail({
+          id: 'in_mcp_v222_rsvp_1',
+          rfc822MessageId: '<mcp-v222-rsvp-1@partner-a.example>',
+          fromName: '外部嘉宾一',
+          fromEmail: 'ext-one@partner-a.example',
+          toEmail: 'calendar-bot@company.example',
+          subject: 'Accepted: MCP V2.22 批量邀约测试',
+          bodyText: '已接受',
+          sentAtIso: '2027-02-09T08:00:00.000Z',
+          attachments: [],
+          rawHeaders: [
+            { name: 'From', value: 'ext-one@partner-a.example' },
+            {
+              name: 'Authentication-Results',
+              value: 'mx1.bot.acme.example; spf=pass; dkim=pass; dmarc=pass',
+            },
+          ],
+          calendarParts: [
+            {
+              contentType: 'text/calendar; method=REPLY',
+              content: [
+                'BEGIN:VCALENDAR',
+                'VERSION:2.0',
+                'PRODID:-//Partner//Client//EN',
+                'METHOD:REPLY',
+                'BEGIN:VEVENT',
+                `UID:${created.icalUid}`,
+                'SEQUENCE:0',
+                'DTSTAMP:20270209T080000Z',
+                'ORGANIZER:mailto:calendar-bot@company.example',
+                'ATTENDEE;PARTSTAT=ACCEPTED:mailto:ext-one@partner-a.example',
+                'END:VEVENT',
+                'END:VCALENDAR',
+              ].join('\r\n'),
+            },
+          ],
+        });
+
+        const getInvRes = await mcp.request('tools/call', {
+          name: 'torchlink_get_calendar_invitation',
+          arguments: { invitationId: created.invitationId, syncReplies: true },
+        });
+        expect(getInvRes.result?.isError).not.toBe(true);
+        const getInv = JSON.parse(
+          (getInvRes.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as {
+          rsvpSummary: { accepted: number; needsAction: number };
+          attendees: Array<{ email: string; partstat: string; respondedAtIso: string | null }>;
+        };
+        expect(getInv.rsvpSummary.accepted).toBe(1);
+        expect(getInv.rsvpSummary.needsAction).toBe(1);
+        expect(getInv.attendees.find((a) => a.email === 'ext-one@partner-a.example')?.partstat).toBe(
+          'ACCEPTED',
+        );
+        expect(
+          getInv.attendees.find((a) => a.email === 'ext-one@partner-a.example')?.respondedAtIso,
+        ).toBe('2027-02-09T08:00:00.000Z');
+
+        // 7. list_calendar_invitations
+        const listInvRes = await mcp.request('tools/call', {
+          name: 'torchlink_list_calendar_invitations',
+          arguments: { status: 'sent', limit: 10, offset: 0 },
+        });
+        expect(listInvRes.result?.isError).not.toBe(true);
+        const listInv = JSON.parse(
+          (listInvRes.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as { total: number; invitations: Array<{ invitationId: string }> };
+        expect(listInv.total).toBe(1);
+        expect(listInv.invitations[0]!.invitationId).toBe(created.invitationId);
+
+        // 8. Reschedule (update -> SEQUENCE=1) and Cancel (cancel -> SEQUENCE=2, METHOD:CANCEL)
+        const updPrevRes = await mcp.request('tools/call', {
+          name: 'torchlink_preview_calendar_invitation',
+          arguments: {
+            mode: 'update',
+            invitationId: created.invitationId,
+            startIso: '2027-02-10T05:00:00.000Z',
+            endIso: '2027-02-10T06:00:00.000Z',
+          },
+        });
+        expect(updPrevRes.result?.isError).not.toBe(true);
+        const updPrev = JSON.parse(
+          (updPrevRes.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as { sequence: number; previewDigest: string };
+        expect(updPrev.sequence).toBe(1);
+
+        const updConfRes = await mcp.request('tools/call', {
+          name: 'torchlink_confirm_calendar_invitation',
+          arguments: {
+            idempotencyKey: 'mcp-v222-update-001',
+            previewDigest: updPrev.previewDigest,
+            mode: 'update',
+            invitationId: created.invitationId,
+            sequence: updPrev.sequence,
+            startIso: '2027-02-10T05:00:00.000Z',
+            endIso: '2027-02-10T06:00:00.000Z',
+          },
+        });
+        expect(updConfRes.result?.isError).not.toBe(true);
+        const updated = JSON.parse(
+          (updConfRes.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as { invitationId: string; sequence: number; status: string };
+        expect(updated.sequence).toBe(1);
+        expect(updated.status).toBe('sent');
+
+        const cancelPrevRes = await mcp.request('tools/call', {
+          name: 'torchlink_preview_calendar_invitation',
+          arguments: {
+            mode: 'cancel',
+            invitationId: updated.invitationId,
+          },
+        });
+        expect(cancelPrevRes.result?.isError).not.toBe(true);
+        const cancelPrev = JSON.parse(
+          (cancelPrevRes.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as { sequence: number; method: string; previewDigest: string };
+        expect(cancelPrev.sequence).toBe(2);
+        expect(cancelPrev.method).toBe('CANCEL');
+
+        const cancelConfRes = await mcp.request('tools/call', {
+          name: 'torchlink_confirm_calendar_invitation',
+          arguments: {
+            idempotencyKey: 'mcp-v222-cancel-001',
+            previewDigest: cancelPrev.previewDigest,
+            mode: 'cancel',
+            invitationId: updated.invitationId,
+            sequence: cancelPrev.sequence,
+          },
+        });
+        expect(cancelConfRes.result?.isError).not.toBe(true);
+        const cancelled = JSON.parse(
+          (cancelConfRes.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as { sequence: number; method: string; status: string };
+        expect(cancelled.sequence).toBe(2);
+        expect(cancelled.method).toBe('CANCEL');
+        expect(cancelled.status).toBe('cancelled');
+
+        // 9. P2-2: partial_failed delivery returns isError: true with clear Chinese warning & deliverySummary
+        v222Kernel.setFailRecipients({
+          'rejected-guest@invalid.example': '550 5.1.1 User unknown',
+        });
+        const partialAttendees = [
+          { email: 'ext-one@partner-a.example', name: '外部嘉宾一' },
+          { email: 'rejected-guest@invalid.example', name: '失效邮箱' },
+        ];
+        const partialPrevRes = await mcp.request('tools/call', {
+          name: 'torchlink_preview_calendar_invitation',
+          arguments: {
+            mode: 'create',
+            title: '部分投递失败诚实降级测试会',
+            startIso: '2027-02-12T02:00:00.000Z',
+            endIso: '2027-02-12T03:00:00.000Z',
+            timeZone: 'Asia/Shanghai',
+            attendees: partialAttendees,
+          },
+        });
+        expect(partialPrevRes.result?.isError).not.toBe(true);
+        const partialPrev = JSON.parse(
+          (partialPrevRes.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as { icalUid: string; sequence: number; previewDigest: string };
+
+        const partialConfRes = await mcp.request('tools/call', {
+          name: 'torchlink_confirm_calendar_invitation',
+          arguments: {
+            idempotencyKey: 'mcp-v222-partial-failed-001',
+            previewDigest: partialPrev.previewDigest,
+            mode: 'create',
+            icalUid: partialPrev.icalUid,
+            sequence: partialPrev.sequence,
+            title: '部分投递失败诚实降级测试会',
+            startIso: '2027-02-12T02:00:00.000Z',
+            endIso: '2027-02-12T03:00:00.000Z',
+            timeZone: 'Asia/Shanghai',
+            attendees: partialAttendees,
+          },
+        });
+        expect(partialConfRes.result?.isError).toBe(true);
+        const partialJson = JSON.parse(
+          (partialConfRes.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as {
+          warning: string;
+          status: string;
+          deliverySummary: {
+            total: number;
+            sentCount: number;
+            failedCount: number;
+            failedAttendees: Array<{ email: string; deliveryError: string | null }>;
+          };
+        };
+        expect(partialJson.status).toBe('partial_failed');
+        expect(partialJson.warning).toContain('部分参会人日程邀约投递失败');
+        expect(partialJson.deliverySummary.total).toBe(2);
+        expect(partialJson.deliverySummary.sentCount).toBe(1);
+        expect(partialJson.deliverySummary.failedCount).toBe(1);
+        expect(partialJson.deliverySummary.failedAttendees[0]!.email).toBe(
+          'rejected-guest@invalid.example',
+        );
+      } finally {
+        await mcp.close();
+      }
+    } finally {
+      await v222App.close();
+      fs.rmSync(v222Dir, { recursive: true, force: true });
     }
   });
 });

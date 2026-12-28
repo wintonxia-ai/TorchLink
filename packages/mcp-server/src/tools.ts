@@ -561,6 +561,289 @@ export const TORCHLINK_MCP_TOOLS: McpToolDefinition[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'torchlink_list_calendar_events',
+    description:
+      '查询指定时间窗口（跨度 <= 90 天）内当前认证 Bot 专属的真实工作日程与已发起的日程邀约（严格单 Bot 三元隔离，绝不越权读取人类私人日程或其他 Bot 日程）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fromIso: {
+          type: 'string',
+          minLength: 1,
+          description: '查询开始时间（必填 ISO 8601 时间戳，例如 2026-12-28T00:00:00Z）。',
+        },
+        toIso: {
+          type: 'string',
+          minLength: 1,
+          description: '查询结束时间（必填 ISO 8601 时间戳，必须晚于 fromIso 且跨度不超过 90 天）。',
+        },
+        includeInvitations: {
+          type: 'boolean',
+          description: '可选：是否包含当前 Bot 发起的活跃 RFC 5545/6047 日程邀约及汇总（默认 true）。',
+        },
+      },
+      required: ['fromIso', 'toIso'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'torchlink_query_free_busy',
+    description:
+      '基于当前 Bot 真实日程、已发邀约及授权 CalDAV 忙闲时段（零标题泄露），动态计算指定时间窗口内的真实 busyBlocks 冲突块与可用 suggestedSlots 推荐时段。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fromIso: {
+          type: 'string',
+          minLength: 1,
+          description: '查询开始时间（必填 ISO 8601 时间戳）。',
+        },
+        toIso: {
+          type: 'string',
+          minLength: 1,
+          description: '查询结束时间（必填 ISO 8601 时间戳，跨度不超过 90 天）。',
+        },
+        durationMinutes: {
+          type: 'integer',
+          minimum: 15,
+          maximum: 480,
+          description: '可选期望会议时长（分钟，15-480，默认 30）。',
+        },
+        timeZone: {
+          type: 'string',
+          minLength: 1,
+          description: '可选 IANA 时区标识（例如 Asia/Shanghai、UTC，默认 Asia/Shanghai）。',
+        },
+      },
+      required: ['fromIso', 'toIso'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'torchlink_preview_calendar_invitation',
+    description:
+      '预览批量 RFC 5545/6047 (.ics) 日程邀约（支持 create 新建、update 改期、cancel 取消）。执行时间/IANA 时区/RRULE 校验、冲突检测、内外参会人分级与默认外部名单隔离预览，返回确定性 SHA-256 previewDigest 与预计 sequence；零写库零外发。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mode: {
+          type: 'string',
+          enum: ['create', 'update', 'cancel'],
+          description: '邀约模式：create（新建，默认）、update（改期/更新，SEQUENCE+1）、cancel（取消，METHOD:CANCEL）。',
+        },
+        invitationId: {
+          type: 'string',
+          minLength: 1,
+          description: 'update 或 cancel 模式下必填：目标既有邀约 ID（必须归属当前 Bot）。',
+        },
+        title: {
+          type: 'string',
+          minLength: 1,
+          description: '会议主题（create 模式下必填，严禁包含换行符或控制字符）。',
+        },
+        startIso: {
+          type: 'string',
+          minLength: 1,
+          description: '会议开始时间 ISO 8601（create 模式下必填）。',
+        },
+        endIso: {
+          type: 'string',
+          minLength: 1,
+          description: '会议结束时间 ISO 8601（create 模式下必填，必须晚于 startIso）。',
+        },
+        timeZone: {
+          type: 'string',
+          minLength: 1,
+          description: 'IANA 时区标识（例如 Asia/Shanghai、America/New_York，默认 Asia/Shanghai）。',
+        },
+        attendees: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 50,
+          description: '受邀参会人列表（1-50 人，create 模式下必填）。',
+          items: {
+            type: 'object',
+            properties: {
+              email: { type: 'string', minLength: 1, description: '参会人邮箱地址。' },
+              name: { type: 'string', description: '可选参会人显示姓名。' },
+              optional: {
+                type: 'boolean',
+                description: '可选：true 标记为可选参会人（OPT-PARTICIPANT），默认 false（REQ-PARTICIPANT）。',
+              },
+            },
+            required: ['email'],
+            additionalProperties: false,
+          },
+        },
+        location: {
+          type: 'string',
+          description: '可选会议地点或线上会议链接。',
+        },
+        description: {
+          type: 'string',
+          description: '可选会议议程说明。',
+        },
+        rrule: {
+          type: ['string', 'null'],
+          description: '可选 RFC 5545 重复规则（严格白名单，如 FREQ=WEEKLY;COUNT=4）。',
+        },
+        recurrenceId: {
+          type: ['string', 'null'],
+          description: '可选重复日程例外实例 RECURRENCE-ID。',
+        },
+        attendeeVisibility: {
+          type: 'string',
+          enum: ['isolated', 'shared'],
+          description:
+            '可选参会人可见性策略：isolated（默认，外部参会人仅收 ORGANIZER + 本人单 ATTENDEE 零名单泄露）或 shared（共享名单）。',
+        },
+        icalUid: {
+          type: 'string',
+          minLength: 1,
+          description: '可选自定义 RFC 5545 UID（create 省略时自动生成）。',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'torchlink_confirm_calendar_invitation',
+    description:
+      '携带必填 idempotencyKey 与 preview_calendar_invitation 返回的 previewDigest 确认投递真实 RFC 5545/6047 (.ics) 批量日程邀约（支持新建 REQUEST、改期 SEQUENCE+1 与取消 CANCEL）。严格绑定当前 Bot 邮箱为组织者、默认隔离外部参会人名单，并支持原子幂等回放与自动外发锁护栏。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        idempotencyKey: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 128,
+          description: '必填幂等键（1-128 位可见 ASCII 字符），确保网络重试不重复外发邀约。',
+        },
+        previewDigest: {
+          type: 'string',
+          minLength: 64,
+          maxLength: 64,
+          description: '必填预览摘要（来自 torchlink_preview_calendar_invitation 返回的 64 位 SHA-256 previewDigest）。',
+        },
+        mode: {
+          type: 'string',
+          enum: ['create', 'update', 'cancel'],
+          description: '邀约模式（必须与 preview 时一致）：create / update / cancel。',
+        },
+        invitationId: {
+          type: 'string',
+          minLength: 1,
+          description: 'update 或 cancel 模式下必填：目标既有邀约 ID。',
+        },
+        icalUid: {
+          type: 'string',
+          minLength: 1,
+          description: 'preview 返回的 RFC 5545 icalUid（create 模式下必填）。',
+        },
+        sequence: {
+          type: 'integer',
+          minimum: 0,
+          description: 'preview 返回的单调递增版本号 SEQUENCE。',
+        },
+        title: {
+          type: 'string',
+          minLength: 1,
+          description: '会议主题（必须与 preview 一致）。',
+        },
+        startIso: {
+          type: 'string',
+          minLength: 1,
+          description: '会议开始时间 ISO 8601（必须与 preview 一致）。',
+        },
+        endIso: {
+          type: 'string',
+          minLength: 1,
+          description: '会议结束时间 ISO 8601（必须与 preview 一致）。',
+        },
+        timeZone: {
+          type: 'string',
+          minLength: 1,
+          description: 'IANA 时区标识（必须与 preview 一致）。',
+        },
+        attendees: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 50,
+          description: '受邀参会人列表（必须与 preview 一致）。',
+          items: {
+            type: 'object',
+            properties: {
+              email: { type: 'string', minLength: 1 },
+              name: { type: 'string' },
+              optional: { type: 'boolean' },
+            },
+            required: ['email'],
+            additionalProperties: false,
+          },
+        },
+        location: { type: 'string' },
+        description: { type: 'string' },
+        rrule: { type: ['string', 'null'] },
+        recurrenceId: { type: ['string', 'null'] },
+        attendeeVisibility: {
+          type: 'string',
+          enum: ['isolated', 'shared'],
+          description: '参会人可见性（默认 isolated，必须与 preview 一致）。',
+        },
+      },
+      required: ['idempotencyKey', 'previewDigest'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'torchlink_list_calendar_invitations',
+    description:
+      '分页列出当前认证 Bot 发起的批量 RFC 5545/6047 日程邀约及参会人 RSVP 回执汇总（严格限定当前 Bot 归属与三元作用域）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: {
+          type: 'string',
+          enum: ['preview', 'sent', 'partial_failed', 'cancelled', 'failed'],
+          description: '可选状态过滤。',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 100,
+          description: '单页返回条数（1-100，默认 20）。',
+        },
+        offset: {
+          type: 'integer',
+          minimum: 0,
+          description: '可选分页偏移量（>= 0，默认 0）。',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'torchlink_get_calendar_invitation',
+    description:
+      '查看当前认证 Bot 发起的单个日程邀约详情与全部参会人最新 RSVP 回执状态（ACCEPTED / DECLINED / TENTATIVE / NEEDS-ACTION 与回复时间）。默认自动触发入站 METHOD:REPLY 回读同步。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        invitationId: {
+          type: 'string',
+          minLength: 1,
+          description: '目标日程邀约 ID（必须归属当前 Bot）。',
+        },
+        syncReplies: {
+          type: 'boolean',
+          description: '可选：是否在查询前同步入站 METHOD:REPLY RSVP 回执（默认 true）。',
+        },
+      },
+      required: ['invitationId'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 function asRecord(args: unknown): Record<string, unknown> {
@@ -636,6 +919,56 @@ function readOptionalBoolean(obj: Record<string, unknown>, key: string): boolean
     throw new InvalidToolParamsError(`参数 ${key} 必须为布尔值`);
   }
   return val;
+}
+
+function readOptionalNullableString(
+  obj: Record<string, unknown>,
+  key: string,
+): string | null | undefined {
+  if (!(key in obj) || obj[key] === undefined) return undefined;
+  if (obj[key] === null) return null;
+  if (typeof obj[key] !== 'string') {
+    throw new InvalidToolParamsError(`参数 ${key} 必须为字符串或 null`);
+  }
+  return obj[key] as string;
+}
+
+function readCalendarAttendeesInput(
+  obj: Record<string, unknown>,
+  required: boolean,
+): Array<{ email: string; name?: string; optional?: boolean }> | undefined {
+  const raw = obj.attendees;
+  if (raw === undefined || raw === null) {
+    if (required) {
+      throw new InvalidToolParamsError('缺少必填参数 attendees（至少包含 1 位参会人）');
+    }
+    return undefined;
+  }
+  if (!Array.isArray(raw)) {
+    throw new InvalidToolParamsError('参数 attendees 必须为参会人对象数组');
+  }
+  if (raw.length === 0 || raw.length > 50) {
+    throw new InvalidToolParamsError('参数 attendees 人数必须在 1 到 50 之间');
+  }
+  return raw.map((item, idx) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new InvalidToolParamsError(`参数 attendees[${idx}] 必须为对象`);
+    }
+    const rec = item as Record<string, unknown>;
+    for (const k of Object.keys(rec)) {
+      if (k !== 'email' && k !== 'name' && k !== 'optional') {
+        throw new InvalidToolParamsError(`参数 attendees[${idx}] 包含未允许字段：${k}`);
+      }
+    }
+    const email = readRequiredString(rec, 'email').trim();
+    const name = readOptionalString(rec, 'name');
+    const optional = readOptionalBoolean(rec, 'optional');
+    return {
+      email,
+      ...(name !== undefined ? { name } : {}),
+      ...(optional !== undefined ? { optional } : {}),
+    };
+  });
 }
 
 function normalizePathForSecurityCheck(filePath: string): string {
@@ -1969,6 +2302,224 @@ export async function dispatchToolCall(
           threadId,
           targetBotId,
           ...(internalNote !== undefined ? { internalNote } : {}),
+        });
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res.result ?? res, null, 2) }],
+        };
+      }
+
+      case 'torchlink_list_calendar_events': {
+        const fromIso = readRequiredString(args, 'fromIso').trim();
+        const toIso = readRequiredString(args, 'toIso').trim();
+        const includeInvitations = readOptionalBoolean(args, 'includeInvitations');
+        const res = await client.execute('list_calendar_events', {
+          fromIso,
+          toIso,
+          ...(includeInvitations !== undefined ? { includeInvitations } : {}),
+        });
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res.result ?? res, null, 2) }],
+        };
+      }
+
+      case 'torchlink_query_free_busy': {
+        const fromIso = readRequiredString(args, 'fromIso').trim();
+        const toIso = readRequiredString(args, 'toIso').trim();
+        const durationMinutes = readOptionalIntInRange(args, 'durationMinutes', 15, 480);
+        const timeZone = readOptionalString(args, 'timeZone')?.trim();
+        const res = await client.execute('query_free_busy', {
+          fromIso,
+          toIso,
+          ...(durationMinutes !== undefined ? { durationMinutes } : {}),
+          ...(timeZone ? { timeZone } : {}),
+        });
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res.result ?? res, null, 2) }],
+        };
+      }
+
+      case 'torchlink_preview_calendar_invitation': {
+        const mode = readOptionalString(args, 'mode') ?? 'create';
+        if (mode !== 'create' && mode !== 'update' && mode !== 'cancel') {
+          throw new InvalidToolParamsError('参数 mode 仅支持 create | update | cancel');
+        }
+        const invitationId = readOptionalString(args, 'invitationId')?.trim();
+        if ((mode === 'update' || mode === 'cancel') && !invitationId) {
+          throw new InvalidToolParamsError(`mode=${mode} 必须提供 invitationId`);
+        }
+        const title =
+          mode === 'create'
+            ? readRequiredString(args, 'title')
+            : readOptionalString(args, 'title');
+        const startIso =
+          mode === 'create'
+            ? readRequiredString(args, 'startIso').trim()
+            : readOptionalString(args, 'startIso')?.trim();
+        const endIso =
+          mode === 'create'
+            ? readRequiredString(args, 'endIso').trim()
+            : readOptionalString(args, 'endIso')?.trim();
+        const timeZone = readOptionalString(args, 'timeZone')?.trim();
+        const attendees = readCalendarAttendeesInput(args, mode === 'create');
+        const location = readOptionalString(args, 'location');
+        const description = readOptionalString(args, 'description');
+        const rrule = readOptionalNullableString(args, 'rrule');
+        const recurrenceId = readOptionalNullableString(args, 'recurrenceId');
+        const attendeeVisibility = readOptionalString(args, 'attendeeVisibility');
+        if (
+          attendeeVisibility !== undefined &&
+          attendeeVisibility !== 'isolated' &&
+          attendeeVisibility !== 'shared'
+        ) {
+          throw new InvalidToolParamsError('参数 attendeeVisibility 仅支持 isolated | shared');
+        }
+        const icalUid = readOptionalString(args, 'icalUid')?.trim();
+
+        const res = await client.execute('preview_calendar_invitation', {
+          mode,
+          ...(invitationId ? { invitationId } : {}),
+          ...(title !== undefined ? { title } : {}),
+          ...(startIso !== undefined ? { startIso } : {}),
+          ...(endIso !== undefined ? { endIso } : {}),
+          ...(timeZone ? { timeZone } : {}),
+          ...(attendees !== undefined ? { attendees } : {}),
+          ...(location !== undefined ? { location } : {}),
+          ...(description !== undefined ? { description } : {}),
+          ...(rrule !== undefined ? { rrule } : {}),
+          ...(recurrenceId !== undefined ? { recurrenceId } : {}),
+          ...(attendeeVisibility !== undefined ? { attendeeVisibility } : {}),
+          ...(icalUid ? { icalUid } : {}),
+        });
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res.result ?? res, null, 2) }],
+        };
+      }
+
+      case 'torchlink_confirm_calendar_invitation': {
+        const idempotencyKey = readRequiredString(args, 'idempotencyKey').trim();
+        const previewDigest = readRequiredString(args, 'previewDigest').trim();
+        const mode = readOptionalString(args, 'mode') ?? 'create';
+        if (mode !== 'create' && mode !== 'update' && mode !== 'cancel') {
+          throw new InvalidToolParamsError('参数 mode 仅支持 create | update | cancel');
+        }
+        const invitationId = readOptionalString(args, 'invitationId')?.trim();
+        if ((mode === 'update' || mode === 'cancel') && !invitationId) {
+          throw new InvalidToolParamsError(`mode=${mode} 必须提供 invitationId`);
+        }
+        const icalUid = readOptionalString(args, 'icalUid')?.trim();
+        const sequence = readOptionalIntInRange(args, 'sequence', 0, 1_000_000);
+        const title = readOptionalString(args, 'title');
+        const startIso = readOptionalString(args, 'startIso')?.trim();
+        const endIso = readOptionalString(args, 'endIso')?.trim();
+        const timeZone = readOptionalString(args, 'timeZone')?.trim();
+        const attendees = readCalendarAttendeesInput(args, mode === 'create');
+        const location = readOptionalString(args, 'location');
+        const description = readOptionalString(args, 'description');
+        const rrule = readOptionalNullableString(args, 'rrule');
+        const recurrenceId = readOptionalNullableString(args, 'recurrenceId');
+        const attendeeVisibility = readOptionalString(args, 'attendeeVisibility');
+        if (
+          attendeeVisibility !== undefined &&
+          attendeeVisibility !== 'isolated' &&
+          attendeeVisibility !== 'shared'
+        ) {
+          throw new InvalidToolParamsError('参数 attendeeVisibility 仅支持 isolated | shared');
+        }
+
+        const res = await client.execute('confirm_calendar_invitation', {
+          idempotencyKey,
+          previewDigest,
+          mode,
+          ...(invitationId ? { invitationId } : {}),
+          ...(icalUid ? { icalUid } : {}),
+          ...(sequence !== undefined ? { sequence } : {}),
+          ...(title !== undefined ? { title } : {}),
+          ...(startIso !== undefined ? { startIso } : {}),
+          ...(endIso !== undefined ? { endIso } : {}),
+          ...(timeZone ? { timeZone } : {}),
+          ...(attendees !== undefined ? { attendees } : {}),
+          ...(location !== undefined ? { location } : {}),
+          ...(description !== undefined ? { description } : {}),
+          ...(rrule !== undefined ? { rrule } : {}),
+          ...(recurrenceId !== undefined ? { recurrenceId } : {}),
+          ...(attendeeVisibility !== undefined ? { attendeeVisibility } : {}),
+        });
+
+        // V2.22 P2-2: Surface failed / partial_failed calendar deliveries honestly with isError: true
+        const resultObj = (res.result ?? res) as Record<string, unknown>;
+        if (resultObj.status === 'failed' || resultObj.status === 'partial_failed') {
+          const rawAttendees = Array.isArray(resultObj.attendees)
+            ? (resultObj.attendees as Array<Record<string, unknown>>)
+            : [];
+          const sentCount = rawAttendees.filter((a) => a.deliveryStatus === 'sent').length;
+          const failedAttendees = rawAttendees
+            .filter((a) => a.deliveryStatus === 'failed')
+            .map((a) => ({
+              email: typeof a.email === 'string' ? a.email : '',
+              deliveryError: typeof a.deliveryError === 'string' ? a.deliveryError : null,
+            }));
+          const failedCount = failedAttendees.length;
+          const warning =
+            resultObj.status === 'partial_failed'
+              ? `部分参会人日程邀约投递失败（成功 ${sentCount} 人，失败 ${failedCount} 人），请核对 deliverySummary.failedAttendees 与 attendees 明细，切勿误判为全员发送成功。`
+              : `日程邀约投递全部失败（成功 ${sentCount} 人，失败 ${failedCount} 人），请核对 deliverySummary.failedAttendees 与 attendees 明细。`;
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    warning,
+                    deliverySummary: {
+                      total: rawAttendees.length,
+                      sentCount,
+                      failedCount,
+                      failedAttendees,
+                    },
+                    ...resultObj,
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+            isError: true,
+          };
+        }
+
+        return {
+          content: [{ type: 'text', text: JSON.stringify(resultObj, null, 2) }],
+        };
+      }
+
+      case 'torchlink_list_calendar_invitations': {
+        const status = readOptionalString(args, 'status');
+        if (
+          status !== undefined &&
+          !['preview', 'sent', 'partial_failed', 'cancelled', 'failed'].includes(status)
+        ) {
+          throw new InvalidToolParamsError(
+            '参数 status 仅支持 preview | sent | partial_failed | cancelled | failed',
+          );
+        }
+        const limit = readOptionalIntInRange(args, 'limit', 1, 100);
+        const offset = readOptionalIntInRange(args, 'offset', 0, 100_000);
+        const res = await client.execute('list_calendar_invitations', {
+          ...(status ? { status } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+          ...(offset !== undefined ? { offset } : {}),
+        });
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res.result ?? res, null, 2) }],
+        };
+      }
+
+      case 'torchlink_get_calendar_invitation': {
+        const invitationId = readRequiredString(args, 'invitationId').trim();
+        const syncReplies = readOptionalBoolean(args, 'syncReplies');
+        const res = await client.execute('get_calendar_invitation', {
+          invitationId,
+          ...(syncReplies !== undefined ? { syncReplies } : {}),
         });
         return {
           content: [{ type: 'text', text: JSON.stringify(res.result ?? res, null, 2) }],

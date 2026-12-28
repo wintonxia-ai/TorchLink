@@ -45,8 +45,9 @@ export interface SecurityOptions {
   handoverSigningPublicKeyPem?: string;
   /**
    * When true, autonomous Bot outbound sends via `/api/v1/internal/bot-gateway/execute`
-   * (`send_email` / `reply_thread` / `send_reply`) are fail-closed blocked (HTTP 423) and
-   * saved as drafts for human review until unlocked after restart reconciliation.
+   * (`send_email` / `reply_thread` / `send_reply`, plus external `confirm_calendar_invitation`)
+   * are fail-closed blocked (HTTP 423) and email sends are saved as drafts for human review
+   * until unlocked after restart reconciliation.
    */
   autoSendLockedOnBoot?: boolean;
 }

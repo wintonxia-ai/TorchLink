@@ -767,6 +767,19 @@ export interface BffStore {
   applyCalendarInvitationReplyPartstat(
     input: ApplyCalendarInvitationReplyInput,
   ): Promise<ApplyCalendarInvitationReplyResult>;
+  listCalendarInvitationsByOrganizer(
+    scope: IsolationScope,
+    organizerEmail: string,
+    options?: {
+      status?: CalendarInvitationStatus;
+      fromIso?: string;
+      toIso?: string;
+      limit?: number;
+      offset?: number;
+      /** V2.22 P1-1: Default true (except when status === 'failed'): deduplicate by ical_uid (max sequence) BEFORE applying outer time-window/status filters */
+      latestOnly?: boolean;
+    },
+  ): Promise<{ items: CalendarInvitationEntity[]; total: number }>;
 
   // Hash-chained Audit Log (triple-isolated)
   appendAuditEvent(input: {

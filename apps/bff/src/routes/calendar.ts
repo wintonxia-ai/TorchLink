@@ -6,7 +6,6 @@ import {
   CalendarInvitationConfirmRequestSchema,
   CalendarInvitationPreviewRequestSchema,
   CalendarInvitationPreviewResponseSchema,
-  CalendarInvitationRecordSchema,
   CalendarProposalResultSchema,
   CalendarRangeDataSchema,
   ExternalAvailabilityPreviewSchema,
@@ -16,10 +15,6 @@ import {
   ReadOnlyDeadlineSchema,
   validateSingleAttendeeEmail,
   type CalendarEvent,
-  type CalendarInvitationAttendeeRole,
-  type CalendarInvitationDeliveryStatus,
-  type CalendarInvitationRecord,
-  type CalendarInvitationStatus,
   type ExternalAvailabilitySlot,
   type PrivateFreeBusyBlock,
   type WorkCalendarEvent,
@@ -36,10 +31,8 @@ import {
 } from '../auth/security';
 import {
   buildCalendarInvitationIcs,
-  buildInvitationEmailBodies,
   computeCalendarInvitationPreviewDigest,
   IcsValidationError,
-  MAX_INVITATION_ATTENDEES,
   validateIanaTzid,
   validateOrGenerateIcalUid,
   validateRecurrenceId,
@@ -47,6 +40,13 @@ import {
   validateStartAndEndIso,
   type NormalizedInvitationAttendee,
 } from '../calendar/ics-engine';
+import {
+  classifyInvitationAttendees,
+  deliverCalendarInvitationBatch,
+  normalizeAndDedupeAttendees,
+  timingSafeHexEqual,
+  toCalendarInvitationRecord,
+} from '../calendar/invitation-service';
 import type { SelfHostedMailKernelAdapter } from '../kernel/types';
 import type { BffStore, CalendarInvitationEntity } from '../store/types';
 import { acquireIdempotencySlot, parseIdempotencyKeyHeader } from '../utils/idempotency';
@@ -181,84 +181,6 @@ async function resolveVisibleCalendarEvents(
       events: [...workEvents, ...cachedPrivate],
     };
   }
-}
-
-function timingSafeHexEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a.trim().toLowerCase(), 'utf8');
-  const bufB = Buffer.from(b.trim().toLowerCase(), 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
-}
-
-function toCalendarInvitationRecord(entity: CalendarInvitationEntity): CalendarInvitationRecord {
-  return CalendarInvitationRecordSchema.parse({
-    invitationId: entity.invitationId,
-    deliveryId: entity.invitationId,
-    icalUid: entity.icalUid,
-    sequence: entity.sequence,
-    method: entity.method,
-    status: entity.status,
-    title: entity.title,
-    description: entity.description,
-    location: entity.location,
-    startIso: entity.startIso,
-    endIso: entity.endIso,
-    tzid: entity.tzid,
-    rrule: entity.rrule ?? null,
-    recurrenceId: entity.recurrenceId ?? null,
-    organizerEmail: entity.organizerEmail,
-    organizerName: entity.organizerName,
-    previewDigest: entity.previewDigest,
-    approvalRef: entity.approvalRef ?? null,
-    createdAt: entity.createdAt,
-    updatedAt: entity.updatedAt,
-    attendees: entity.attendees.map((att) => ({
-      email: att.attendeeEmail,
-      name: att.attendeeName,
-      role: att.role,
-      isExternal: att.isExternal,
-      deliveryStatus: att.deliveryStatus,
-      deliveryError: att.deliveryError ?? null,
-      rfcMessageId: att.rfcMessageId ?? null,
-      partstat: att.partstat,
-      replySequence: att.replySequence,
-      replyComment: att.replyComment ?? null,
-      repliedAt: att.repliedAt ?? null,
-      replyMessageId: att.replyMessageId ?? null,
-      updatedAt: att.updatedAt,
-    })),
-  });
-}
-
-function normalizeAndDedupeAttendees(
-  rawAttendees: Array<{
-    email: string;
-    name?: string;
-    role?: CalendarInvitationAttendeeRole;
-  }>,
-): NormalizedInvitationAttendee[] {
-  const deduped: NormalizedInvitationAttendee[] = [];
-  const seen = new Set<string>();
-  for (const item of rawAttendees) {
-    const email = normalizeValidMailboxEmail(item.email);
-    if (!email) {
-      throw new IcsValidationError('invalid_attendee_email', `参会人邮箱地址格式无效：${item.email}`);
-    }
-    if (seen.has(email)) continue;
-    seen.add(email);
-    deduped.push({
-      email,
-      name: (item.name ?? '').trim(),
-      role: item.role ?? 'REQ-PARTICIPANT',
-    });
-  }
-  if (deduped.length === 0 || deduped.length > MAX_INVITATION_ATTENDEES) {
-    throw new IcsValidationError(
-      'invalid_attendees',
-      `参会人数必须在 1–${MAX_INVITATION_ATTENDEES} 人之间（去重后当前为 ${deduped.length} 人）`,
-    );
-  }
-  return deduped;
 }
 
 type ResolvedOrganizerResult =
@@ -1037,19 +959,7 @@ export function registerCalendarRoutes(app: FastifyInstance, deps: CalendarRoute
       });
     }
 
-    const classifiedAttendees = await Promise.all(
-      attendees.map(async (att) => {
-        const internal = await store.findActiveInternalSenderByEmailInLegalEntity(
-          auth.scope.tenantId,
-          auth.scope.legalEntityId,
-          att.email,
-        );
-        return {
-          ...att,
-          isExternal: internal === null,
-        };
-      }),
-    );
+    const classifiedAttendees = await classifyInvitationAttendees(store, auth.scope, attendees);
 
     const internalAttendeeCount = classifiedAttendees.filter((a) => !a.isExternal).length;
     const externalAttendeeCount = classifiedAttendees.filter((a) => a.isExternal).length;
@@ -1265,27 +1175,9 @@ export function registerCalendarRoutes(app: FastifyInstance, deps: CalendarRoute
         });
       }
 
-      const classifiedAttendees = await Promise.all(
-        attendees.map(async (att) => {
-          const internal = await store.findActiveInternalSenderByEmailInLegalEntity(
-            auth.scope.tenantId,
-            auth.scope.legalEntityId,
-            att.email,
-          );
-          return {
-            ...att,
-            isExternal: internal === null,
-          };
-        }),
-      );
+      const classifiedAttendees = await classifyInvitationAttendees(store, auth.scope, attendees);
 
       // Validate ICS buildability up front before persisting to DB
-      const internalOnlyAttendees: NormalizedInvitationAttendee[] = classifiedAttendees
-        .filter((a) => !a.isExternal)
-        .map(({ email, name, role }) => ({ email, name, role }));
-      const internalCount = internalOnlyAttendees.length;
-      const externalCount = classifiedAttendees.length - internalCount;
-
       let sharedIcsContent: string;
       try {
         sharedIcsContent = buildCalendarInvitationIcs({
@@ -1371,72 +1263,13 @@ export function registerCalendarRoutes(app: FastifyInstance, deps: CalendarRoute
         });
       }
 
-      // 6. Per-attendee isolated iMIP MIME delivery (P0-2 + P2-5 strict external privacy isolation)
-      const orgDomain = orgRes.organizerEmail.split('@')[1] || 'company.example';
-      const deliveryUpdates: Array<{
-        attendeeEmail: string;
-        deliveryStatus: CalendarInvitationDeliveryStatus;
-        deliveryError?: string | null;
-        rfcMessageId?: string | null;
-      }> = [];
-      let sentCount = 0;
-      let identityNotFoundCount = 0;
-
-      for (let idx = 0; idx < classifiedAttendees.length; idx += 1) {
-        const att = classifiedAttendees[idx]!;
-        const rfc822MessageId = `<tl-ics-${invitationId}-${idx}@${orgDomain}>`;
-
-        let recipientIcs: string;
-        let recipientAttendeeSummary: string | undefined;
-
-        if (attendeeVisibility === 'shared') {
-          recipientIcs = sharedIcsContent;
-          recipientAttendeeSummary = `共 ${classifiedAttendees.length} 人（内部 ${internalCount} 人，外部 ${externalCount} 人）`;
-        } else if (att.isExternal) {
-          // P0-2: External isolated recipient receives ONLY ORGANIZER + their own single ATTENDEE line,
-          // with ZERO internal employees, ZERO other external attendees, and ZERO headcount split disclosure!
-          recipientIcs = buildCalendarInvitationIcs({
-            icalUid,
-            sequence: req.sequence,
-            method: req.method,
-            title: req.title,
-            description: req.description ?? '',
-            location: req.location ?? '',
-            startIso: normalizedStartIso,
-            endIso: normalizedEndIso,
-            tzid,
-            rrule: normalizedRrule,
-            recurrenceId: normalizedRecurrenceId,
-            organizerEmail: orgRes.organizerEmail,
-            organizerName: orgRes.organizerName,
-            attendees: [{ email: att.email, name: att.name, role: att.role }],
-          });
-          recipientAttendeeSummary = undefined;
-        } else {
-          // Internal colleague in isolated mode sees internal colleagues only (no cross-vendor external leak)
-          recipientIcs = buildCalendarInvitationIcs({
-            icalUid,
-            sequence: req.sequence,
-            method: req.method,
-            title: req.title,
-            description: req.description ?? '',
-            location: req.location ?? '',
-            startIso: normalizedStartIso,
-            endIso: normalizedEndIso,
-            tzid,
-            rrule: normalizedRrule,
-            recurrenceId: normalizedRecurrenceId,
-            organizerEmail: orgRes.organizerEmail,
-            organizerName: orgRes.organizerName,
-            attendees: internalOnlyAttendees,
-          });
-          recipientAttendeeSummary =
-            externalCount > 0
-              ? `本企业内部参会人 ${internalCount} 人（外部受邀人已按隔离策略独立投递）`
-              : `本企业内部参会人 ${internalCount} 人`;
-        }
-
-        const emailBodies = buildInvitationEmailBodies({
+      // 6. Per-attendee isolated iMIP MIME delivery (shared V2.16 core)
+      const { finalStatus, sentCount, identityNotFoundCount, deliveryUpdates } =
+        await deliverCalendarInvitationBatch({
+          kernel,
+          invitationId,
+          icalUid,
+          sequence: req.sequence,
           method: req.method,
           title: req.title,
           description: req.description ?? '',
@@ -1445,57 +1278,13 @@ export function registerCalendarRoutes(app: FastifyInstance, deps: CalendarRoute
           endIso: normalizedEndIso,
           tzid,
           rrule: normalizedRrule,
+          recurrenceId: normalizedRecurrenceId,
           organizerEmail: orgRes.organizerEmail,
           organizerName: orgRes.organizerName,
-          attendeeSummary: recipientAttendeeSummary,
+          attendeeVisibility,
+          classifiedAttendees,
+          sharedIcsContent,
         });
-
-        const kernelRes = await kernel.submitCalendarInvitationEmail({
-          actionId: `${invitationId}_${idx}`,
-          mailboxAddress: orgRes.organizerEmail,
-          fromDisplay: orgRes.organizerName,
-          to: att.email,
-          toDisplay: att.name || undefined,
-          subject: emailBodies.subject,
-          bodyText: emailBodies.bodyText,
-          bodyHtml: emailBodies.bodyHtml,
-          calendarPart: {
-            method: req.method,
-            icsContent: recipientIcs,
-            filename: 'invite.ics',
-          },
-          rfc822MessageId,
-        });
-
-        if (kernelRes.outcome === 'accepted') {
-          sentCount += 1;
-          deliveryUpdates.push({
-            attendeeEmail: att.email,
-            deliveryStatus: 'sent',
-            deliveryError: null,
-            rfcMessageId: kernelRes.rfc822MessageId,
-          });
-        } else {
-          if (kernelRes.rejectReason === 'sender_identity_not_found') {
-            identityNotFoundCount += 1;
-          }
-          deliveryUpdates.push({
-            attendeeEmail: att.email,
-            deliveryStatus: 'failed',
-            deliveryError: kernelRes.detail,
-            rfcMessageId: kernelRes.rfc822MessageId,
-          });
-        }
-      }
-
-      const finalStatus: CalendarInvitationStatus =
-        sentCount === classifiedAttendees.length
-          ? req.method === 'CANCEL'
-            ? 'cancelled'
-            : 'sent'
-          : sentCount > 0
-            ? 'partial_failed'
-            : 'failed';
 
       const updatedEntity = await store.updateCalendarInvitationDeliveryResult(
         auth.scope,

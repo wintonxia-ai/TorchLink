@@ -3734,6 +3734,131 @@ export class PgBffStore implements BffStore {
       client.release();
     }
   }
+
+  async listCalendarInvitationsByOrganizer(
+    scope: IsolationScope,
+    organizerEmail: string,
+    options?: {
+      status?: CalendarInvitationStatus;
+      fromIso?: string;
+      toIso?: string;
+      limit?: number;
+      offset?: number;
+      latestOnly?: boolean;
+    },
+  ): Promise<{ items: CalendarInvitationEntity[]; total: number }> {
+    const normalizedOrganizer = organizerEmail.trim().toLowerCase();
+    if (!normalizedOrganizer) {
+      return { items: [], total: 0 };
+    }
+
+    const useLatestOnly = options?.latestOnly !== false && options?.status !== 'failed';
+    const hasTimeWindow = Boolean(options?.fromIso && options?.toIso);
+    const filterValues: unknown[] = [
+      scope.tenantId,
+      scope.legalEntityId,
+      scope.projectId,
+      normalizedOrganizer,
+    ];
+    const outerWhereParts: string[] = [];
+
+    if (options?.status) {
+      filterValues.push(options.status);
+      outerWhereParts.push(`status = $${filterValues.length}`);
+    }
+    if (hasTimeWindow) {
+      filterValues.push(options!.fromIso);
+      const fromParam = `$${filterValues.length}`;
+      filterValues.push(options!.toIso);
+      const toParam = `$${filterValues.length}`;
+      outerWhereParts.push(`end_iso::timestamptz > ${fromParam}::timestamptz`);
+      outerWhereParts.push(`start_iso::timestamptz < ${toParam}::timestamptz`);
+    }
+
+    const fromSource = useLatestOnly
+      ? `(
+           SELECT DISTINCT ON (ical_uid) *
+             FROM calendar_invitations
+            WHERE tenant_id = $1
+              AND legal_entity_id = $2
+              AND project_id = $3
+              AND LOWER(organizer_email) = LOWER($4)
+              AND status <> 'failed'
+            ORDER BY ical_uid, sequence DESC, updated_at DESC
+         ) latest`
+      : 'calendar_invitations';
+
+    const effectiveWhereParts = useLatestOnly
+      ? outerWhereParts
+      : [
+          'tenant_id = $1',
+          'legal_entity_id = $2',
+          'project_id = $3',
+          'LOWER(organizer_email) = LOWER($4)',
+          ...outerWhereParts,
+        ];
+    const outerWhereClause =
+      effectiveWhereParts.length > 0 ? `WHERE ${effectiveWhereParts.join(' AND ')}` : '';
+    const orderByClause = hasTimeWindow
+      ? 'ORDER BY start_iso ASC, updated_at DESC, invitation_id DESC'
+      : 'ORDER BY created_at DESC, invitation_id DESC';
+
+    const countRes = await this.pool.query(
+      `SELECT COUNT(*)::int AS total
+         FROM ${fromSource}
+        ${outerWhereClause}`,
+      filterValues,
+    );
+    const total = Number(countRes.rows[0]?.total ?? 0);
+    if (total === 0) {
+      return { items: [], total: 0 };
+    }
+
+    const limit = Math.max(1, Math.min(1000, options?.limit ?? 20));
+    const offset = Math.max(0, options?.offset ?? 0);
+    const listValues = [...filterValues, limit, offset];
+    const limitParam = `$${filterValues.length + 1}`;
+    const offsetParam = `$${filterValues.length + 2}`;
+
+    const invRes = await this.pool.query(
+      `SELECT *
+         FROM ${fromSource}
+        ${outerWhereClause}
+        ${orderByClause}
+        LIMIT ${limitParam}
+       OFFSET ${offsetParam}`,
+      listValues,
+    );
+    if (invRes.rows.length === 0) {
+      return { items: [], total };
+    }
+
+    const invitationIds = invRes.rows.map((r) => String(r.invitation_id));
+    const attRes = await this.pool.query(
+      `SELECT *
+         FROM calendar_invitation_attendees
+        WHERE tenant_id = $1
+          AND legal_entity_id = $2
+          AND project_id = $3
+          AND invitation_id = ANY($4::text[])
+        ORDER BY attendee_email ASC`,
+      [scope.tenantId, scope.legalEntityId, scope.projectId, invitationIds],
+    );
+
+    const attendeesByInvId = new Map<string, Record<string, unknown>[]>();
+    for (const row of attRes.rows as Record<string, unknown>[]) {
+      const invId = String(row.invitation_id);
+      const list = attendeesByInvId.get(invId) ?? [];
+      list.push(row);
+      attendeesByInvId.set(invId, list);
+    }
+
+    const items = (invRes.rows as Record<string, unknown>[]).map((row) => {
+      const invId = String(row.invitation_id);
+      return mapCalendarInvitationRow(row, attendeesByInvId.get(invId) ?? []);
+    });
+    return { items, total };
+  }
 }
 
 /* ---- Row Mappers ---- */

@@ -44,7 +44,7 @@ import {
   type AuthContext,
   type SecurityOptions,
 } from '../auth/security';
-import { parseInboundIcsReply } from '../calendar/ics-engine';
+import { processInboundCalendarReplies } from '../calendar/invitation-service';
 import {
   KernelBlobDownloadError,
   type SelfHostedMailKernelAdapter,
@@ -533,8 +533,6 @@ export async function syncInboundMessagesFromKernel(
     return aSafe - bSafe;
   });
 
-  const normalizedSyncOrganizerEmail = normalizeValidMailboxEmail(mailboxAddress);
-
   for (const msg of orderedInbound) {
     if (await store.hasInboundMessageId(scope, msg.rfc822MessageId)) {
       continue;
@@ -550,10 +548,7 @@ export async function syncInboundMessagesFromKernel(
     });
     const {
       normalizedFromEmail,
-      authResult,
-      candidateInternalSender,
       internalSender,
-      isSameEnterpriseInternal,
       resolvedFromName,
       verificationLevel,
       verifyLabel,
@@ -626,92 +621,14 @@ export async function syncInboundMessagesFromKernel(
 
     await store.saveMailThread(scope, newThread);
 
-    // V2.16: Process inbound RFC 5545/6047 METHOD:REPLY iMIP calendar parts with strict anti-spoofing
-    if (msg.calendarParts && msg.calendarParts.length > 0) {
-      const verifiedReplySender = (() => {
-        const validFrom = normalizeValidMailboxEmail(normalizedFromEmail);
-        if (!validFrom) return null;
-        if (msg.fromCount !== undefined && msg.fromCount !== 1) return null;
-        if (msg.rawFromHeaderCount !== undefined && msg.rawFromHeaderCount !== 1) return null;
-
-        const fromHeaderVals = msg.rawHeaders
-          .filter((h) => h.name.trim().toLowerCase() === 'from')
-          .map((h) => h.value);
-        if (fromHeaderVals.length > 1) return null;
-        if (fromHeaderVals.length === 1) {
-          const strictEmail = extractStrictSingleRfc5322Email(fromHeaderVals[0]!);
-          if (!strictEmail || strictEmail !== validFrom) return null;
-        }
-
-        // Internal sender address: MUST pass local internal anti-spoofing gate (blocks external forging colleague)
-        if (candidateInternalSender !== null) {
-          return isSameEnterpriseInternal ? validFrom : null;
-        }
-
-        // External attendee: reject explicit SPF/DKIM/DMARC failures or forged Authentication-Results headers
-        if (
-          authResult.spf === 'fail' ||
-          authResult.dkim === 'fail' ||
-          authResult.dmarc === 'fail' ||
-          authResult.forgedHeaderStripped
-        ) {
-          return null;
-        }
-        return validFrom;
-      })();
-
-      if (verifiedReplySender && normalizedSyncOrganizerEmail) {
-        for (const calPart of msg.calendarParts) {
-          const parsedReply = parseInboundIcsReply(calPart.content);
-          if (!parsedReply.ok) continue;
-
-          // HARD ANTI-SPOOFING REDLINE: Sender A may ONLY update Attendee A's own PARTSTAT, NEVER Attendee B!
-          const matchedAttendee = parsedReply.attendees.find(
-            (att) => att.email.toLowerCase() === verifiedReplySender,
-          );
-          if (!matchedAttendee) continue;
-
-          // P0-1: Bind lookup strictly to current synced mailbox `organizerEmail`
-          // P1-1: Prefer VEVENT DTSTAMP, falling back to msg.sentAtIso for same-SEQUENCE timestamp monotonicity
-          const replyTimestampIso = parsedReply.replyDtstampIso ?? msg.sentAtIso;
-          const applyRes = await store.applyCalendarInvitationReplyPartstat({
-            tenantId: scope.tenantId,
-            legalEntityId: scope.legalEntityId,
-            organizerEmail: normalizedSyncOrganizerEmail,
-            icalUid: parsedReply.uid,
-            attendeeEmail: verifiedReplySender,
-            partstat: matchedAttendee.partstat,
-            incomingSequence: parsedReply.sequence,
-            replyComment: parsedReply.comment ?? null,
-            repliedAtIso: replyTimestampIso,
-            replyMessageId: msg.rfc822MessageId,
-          });
-
-          if (applyRes.updated && applyRes.invitation) {
-            await store.appendAuditEvent({
-              scope: {
-                tenantId: applyRes.invitation.tenantId,
-                legalEntityId: applyRes.invitation.legalEntityId,
-                projectId: applyRes.invitation.projectId,
-              },
-              actorPrincipalId: applyRes.invitation.principalId,
-              eventType: 'calendar.invitation.reply_applied',
-              resourceType: 'calendar_invitation',
-              resourceId: applyRes.invitation.invitationId,
-              payload: {
-                icalUid: parsedReply.uid,
-                organizerEmail: normalizedSyncOrganizerEmail,
-                attendeeEmail: verifiedReplySender,
-                partstat: matchedAttendee.partstat,
-                incomingSequence: parsedReply.sequence,
-                repliedAtIso: replyTimestampIso,
-                replyMessageId: msg.rfc822MessageId,
-              },
-            });
-          }
-        }
-      }
-    }
+    // V2.16: Process inbound RFC 5545/6047 METHOD:REPLY iMIP calendar parts (shared security core)
+    await processInboundCalendarReplies({
+      store,
+      scope,
+      organizerEmail: mailboxAddress,
+      msg,
+      verification,
+    });
 
     await store.markInboundMessageSynced(scope, msg.rfc822MessageId);
   }

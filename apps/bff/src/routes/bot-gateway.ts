@@ -10,15 +10,53 @@ import {
   compileVisualMailTemplateToHtml,
   IN_FLIGHT_UNKNOWN_HONEST_NOTICE,
   isPrivateFreeBusyBlock,
+  PrivateFreeBusyBlockSchema,
+  type CalendarEvent,
+  type CalendarInvitationAttendeeVisibility,
+  type CalendarInvitationMethod,
   type ComposeDraft,
   type MailAttachment,
   type MailMessage,
   type MailThread,
+  type WorkCalendarEvent,
 } from '@torchlink/core-sdk';
-import { sanitizeSenderDisplayName } from '../auth/host-assertion';
-import { timingSafeSecretEqual, type SecurityOptions } from '../auth/security';
+import {
+  normalizeValidMailboxEmail,
+  sanitizeSenderDisplayName,
+} from '../auth/host-assertion';
+import { resolveAutoSendLockedOnBoot, timingSafeSecretEqual, type SecurityOptions } from '../auth/security';
+import {
+  assertNoIllegalControlChars,
+  buildCalendarInvitationIcs,
+  computeCalendarInvitationPreviewDigest,
+  IcsValidationError,
+  validateIanaTzid,
+  validateOrGenerateIcalUid,
+  validateRecurrenceId,
+  validateRrule,
+  validateStartAndEndIso,
+  type NormalizedInvitationAttendee,
+} from '../calendar/ics-engine';
+import {
+  classifyInvitationAttendees,
+  computeRealSuggestedSlots,
+  deliverCalendarInvitationBatch,
+  formatUtcMsInTimeZone,
+  normalizeAndDedupeAttendees,
+  processInboundCalendarReplies,
+  summarizeInvitationRsvp,
+  timingSafeHexEqual,
+  zonedWallClockToUtcMs,
+  type RealBusyBlock,
+} from '../calendar/invitation-service';
 import { KernelBlobDownloadError, type SelfHostedMailKernelAdapter } from '../kernel/types';
-import type { BffStore, BotEntity, IsolationScope, StoredDraftRecord } from '../store/types';
+import type {
+  BffStore,
+  BotEntity,
+  CalendarInvitationEntity,
+  IsolationScope,
+  StoredDraftRecord,
+} from '../store/types';
 import {
   ATTACHMENT_DOWNLOAD_CSP_HEADER,
   buildSafeContentDisposition,
@@ -30,6 +68,11 @@ import {
   resolveSafeAttachmentMimeType,
 } from '../utils/attachment-security';
 import { extractPlainTextFromHtml, sanitizeOutgoingHtml } from '../utils/html-text-extractor';
+import {
+  acquireIdempotencySlot,
+  parseIdempotencyKeyHeader,
+  validateIdempotencyKeyValue,
+} from '../utils/idempotency';
 import { evaluateInboundMessageVerification } from '../utils/inbound-verification';
 import {
   formatBracketedRfcMessageId,
@@ -45,6 +88,8 @@ export interface BotGatewayRouteDeps {
   maxAttachmentDownloadBytes?: number;
   /** V2.20: Bounded per-Bot sliding-window attachment download limit per minute (default 60) */
   attachmentDownloadRateLimitPerMin?: number;
+  /** V2.22: Lease timeout (ms) for stale status_code=0 idempotency placeholders (default 120_000) */
+  idempotencyInProgressTtlMs?: number;
 }
 
 const MAX_RECIPIENTS_PER_EMAIL = 20;
@@ -147,11 +192,30 @@ const SUPPORTED_GATEWAY_ACTIONS = [
   'internal_forward',
   'list_templates',
   'list_contacts',
+  'list_calendar_events',
   'query_free_busy',
+  'preview_calendar_invitation',
+  'confirm_calendar_invitation',
+  'list_calendar_invitations',
+  'get_calendar_invitation',
   'read_sync_health',
   'prepare_draft_intent',
   'check_mailbox_status',
 ] as const;
+
+const MAX_CALENDAR_QUERY_SPAN_DAYS = 90;
+const MAX_CALENDAR_QUERY_SPAN_MS = MAX_CALENDAR_QUERY_SPAN_DAYS * 24 * 60 * 60 * 1000;
+const MAX_INVITATION_TITLE_LENGTH = 200;
+const MAX_INVITATION_LOCATION_LENGTH = 500;
+const MAX_INVITATION_DESCRIPTION_LENGTH = 10_000;
+const MAX_INVITATION_ATTENDEE_NAME_LENGTH = 200;
+
+const BotCalendarAttendeeInputSchema = z.object({
+  email: z.string(),
+  name: z.string().optional(),
+  optional: z.boolean().optional(),
+  role: z.enum(['REQ-PARTICIPANT', 'OPT-PARTICIPANT']).optional(),
+});
 
 const MAX_THREAD_LABELS_PER_MUTATION = 10;
 const MAX_SINGLE_LABEL_LENGTH = 40;
@@ -193,6 +257,33 @@ const BotGatewayExecuteBodySchema = z.object({
       type: ContactGroupFilterSchema.optional(),
       inviteeEmail: z.string().trim().optional(),
       weekStart: z.string().trim().optional(),
+      // Calendar & ICS Invitation params (V2.22)
+      fromIso: z.string().trim().min(1).optional(),
+      toIso: z.string().trim().min(1).optional(),
+      includeInvitations: z.boolean().optional(),
+      durationMinutes: z.number().int().min(15).max(480).optional(),
+      timeZone: z.string().trim().min(1).optional(),
+      tzid: z.string().trim().min(1).optional(),
+      mode: z.enum(['create', 'update', 'cancel']).optional(),
+      invitationId: z.string().trim().min(1).optional(),
+      icalUid: z.string().trim().min(1).optional(),
+      sequence: z.number().int().min(0).optional(),
+      title: z.string().optional(),
+      description: z.string().optional(),
+      location: z.string().optional(),
+      startIso: z.string().trim().min(1).optional(),
+      endIso: z.string().trim().min(1).optional(),
+      rrule: z.string().nullable().optional(),
+      recurrenceId: z.string().nullable().optional(),
+      attendees: z.array(BotCalendarAttendeeInputSchema).optional(),
+      attendeeVisibility: z.enum(['isolated', 'shared']).optional(),
+      organizerEmail: z.string().optional(),
+      organizerName: z.string().optional(),
+      previewDigest: z.string().trim().min(1).optional(),
+      idempotencyKey: z.string().optional(),
+      approvalRef: z.string().trim().max(128).nullable().optional(),
+      status: z.enum(['preview', 'sent', 'partial_failed', 'cancelled', 'failed']).optional(),
+      syncReplies: z.boolean().optional(),
       // Thread organize params (V2.21)
       unread: z.boolean().optional(),
       archived: z.boolean().optional(),
@@ -628,6 +719,238 @@ export function isDraftOwnedByBot(draftRecord: StoredDraftRecord, bot: BotEntity
   return draft.botId === bot.record.id || draft.ownerBotId === bot.record.id;
 }
 
+/**
+ * V2.22: Single-Bot least-privilege work-calendar event ownership gate.
+ * Strictly blocks human private/work events and peer Bots' events within the same project scope.
+ */
+export function isWorkCalendarEventOwnedByBot(
+  ev: CalendarEvent,
+  bot: BotEntity,
+): ev is WorkCalendarEvent {
+  if (isPrivateFreeBusyBlock(ev)) return false;
+  if (ev.ownerBotId) {
+    return ev.ownerBotId === bot.record.id;
+  }
+  const botMailbox = normalizeValidMailboxEmail(bot.record.mailbox);
+  if (
+    botMailbox &&
+    ev.attendeeEmail &&
+    normalizeValidMailboxEmail(ev.attendeeEmail) === botMailbox
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * V2.22: Single-Bot least-privilege calendar invitation ownership gate.
+ * Because `calendar_invitations.principal_id` stores a real human FK (zero SQL migration),
+ * ownership MUST strictly verify triple scope + exact `organizerEmail === bot.record.mailbox` match.
+ */
+export function isCalendarInvitationOwnedByBot(
+  inv: CalendarInvitationEntity,
+  bot: BotEntity,
+): boolean {
+  const botMailbox = normalizeValidMailboxEmail(bot.record.mailbox);
+  if (!botMailbox) return false;
+  return (
+    inv.tenantId === bot.tenantId &&
+    inv.legalEntityId === bot.legalEntityId &&
+    inv.projectId === bot.projectId &&
+    normalizeValidMailboxEmail(inv.organizerEmail) === botMailbox
+  );
+}
+
+const CALENDAR_WINDOW_PAGE_SIZE = 1000;
+
+async function listAllLatestCalendarInvitationsInWindow(
+  store: BffStore,
+  scope: IsolationScope,
+  organizerEmail: string,
+  fromIso: string,
+  toIso: string,
+): Promise<CalendarInvitationEntity[]> {
+  const all: CalendarInvitationEntity[] = [];
+  let offset = 0;
+  while (true) {
+    const page = await store.listCalendarInvitationsByOrganizer(scope, organizerEmail, {
+      latestOnly: true,
+      fromIso,
+      toIso,
+      limit: CALENDAR_WINDOW_PAGE_SIZE,
+      offset,
+    });
+    all.push(...page.items);
+    if (page.items.length < CALENDAR_WINDOW_PAGE_SIZE || all.length >= page.total) {
+      break;
+    }
+    offset += page.items.length;
+  }
+  return all;
+}
+
+function toBotCalendarInvitationSummary(inv: CalendarInvitationEntity) {
+  return {
+    invitationId: inv.invitationId,
+    icalUid: inv.icalUid,
+    sequence: inv.sequence,
+    method: inv.method,
+    status: inv.status,
+    title: inv.title,
+    location: inv.location,
+    startIso: inv.startIso,
+    endIso: inv.endIso,
+    timeZone: inv.tzid,
+    tzid: inv.tzid,
+    rrule: inv.rrule ?? null,
+    recurrenceId: inv.recurrenceId ?? null,
+    organizerEmail: inv.organizerEmail,
+    organizerName: inv.organizerName,
+    attendeeCount: inv.attendees.length,
+    rsvpSummary: summarizeInvitationRsvp(inv),
+    createdAt: inv.createdAt,
+    updatedAt: inv.updatedAt,
+  };
+}
+
+function toBotCalendarInvitationDetail(inv: CalendarInvitationEntity) {
+  return {
+    ...toBotCalendarInvitationSummary(inv),
+    description: inv.description,
+    previewDigest: inv.previewDigest,
+    approvalRef: inv.approvalRef ?? null,
+    attendees: inv.attendees.map((att) => ({
+      email: att.attendeeEmail,
+      name: att.attendeeName,
+      role: att.role,
+      optional: att.role === 'OPT-PARTICIPANT',
+      isExternal: att.isExternal,
+      deliveryStatus: att.deliveryStatus,
+      deliveryError: att.deliveryError ?? null,
+      rfcMessageId: att.rfcMessageId ?? null,
+      partstat: att.partstat,
+      replySequence: att.replySequence,
+      replyComment: att.replyComment ?? null,
+      repliedAt: att.repliedAt ?? null,
+      respondedAtIso: att.repliedAt ?? null,
+      replyMessageId: att.replyMessageId ?? null,
+      updatedAt: att.updatedAt,
+    })),
+  };
+}
+
+async function collectBotRealBusyBlocks(params: {
+  store: BffStore;
+  kernel: SelfHostedMailKernelAdapter;
+  scope: IsolationScope;
+  bot: BotEntity;
+  fromIso: string;
+  toIso: string;
+  timeZone: string;
+  excludeIcalUid?: string;
+}): Promise<{
+  busyBlocks: RealBusyBlock[];
+  caldavSynced: boolean;
+  caldavWarning?: string;
+}> {
+  const { store, kernel, scope, bot, fromIso, toIso, timeZone, excludeIcalUid } = params;
+  const fromMs = Date.parse(fromIso);
+  const toMs = Date.parse(toIso);
+  const botMailbox = normalizeValidMailboxEmail(bot.record.mailbox) ?? '';
+  const blocks: RealBusyBlock[] = [];
+
+  // 1. Current Bot's own work calendar events (zero human/other-Bot leakage)
+  const rawWorkEvents = await store.listWorkCalendarEvents(scope);
+  for (const ev of rawWorkEvents) {
+    if (!isWorkCalendarEventOwnedByBot(ev, bot)) continue;
+    if (ev.status === 'cancelled' || ev.status === 'declined') continue;
+    const evStartMs = zonedWallClockToUtcMs(ev.date, ev.startTime, ev.timezone || timeZone);
+    const evEndMs = zonedWallClockToUtcMs(ev.date, ev.endTime, ev.timezone || timeZone);
+    if (evStartMs === null || evEndMs === null || evEndMs <= evStartMs) continue;
+    if (evEndMs > fromMs && evStartMs < toMs) {
+      blocks.push({
+        startIso: new Date(evStartMs).toISOString(),
+        endIso: new Date(evEndMs).toISOString(),
+        status: ev.status === 'proposed_pending' ? 'TENTATIVE' : 'BUSY',
+        source: 'bot_calendar',
+      });
+    }
+  }
+
+  // 2. Current Bot's own active latest-per-UID calendar invitations (P1-1 deduplicated in store BEFORE window filter; P2-3 paginated in 1000-row chunks)
+  if (botMailbox) {
+    const latestInvitations = await listAllLatestCalendarInvitationsInWindow(
+      store,
+      scope,
+      botMailbox,
+      fromIso,
+      toIso,
+    );
+    for (const inv of latestInvitations) {
+      if (excludeIcalUid && inv.icalUid === excludeIcalUid) continue;
+      if (inv.method === 'CANCEL' || inv.status === 'cancelled' || inv.status === 'failed') {
+        continue;
+      }
+      const invStartMs = Date.parse(inv.startIso);
+      const invEndMs = Date.parse(inv.endIso);
+      if (!Number.isFinite(invStartMs) || !Number.isFinite(invEndMs) || invEndMs <= invStartMs) {
+        continue;
+      }
+      if (invEndMs > fromMs && invStartMs < toMs) {
+        blocks.push({
+          startIso: new Date(invStartMs).toISOString(),
+          endIso: new Date(invEndMs).toISOString(),
+          status: 'BUSY',
+          source: 'bot_invitation',
+        });
+      }
+    }
+  }
+
+  // 3. Current Bot's own CalDAV free/busy blocks (strictly stripped via PrivateFreeBusyBlockSchema — ZERO title/location leak!)
+  let caldavSynced = false;
+  let caldavWarning: string | undefined;
+  if (botMailbox) {
+    const fromLocalDate = formatUtcMsInTimeZone(fromMs, timeZone).date;
+    const toLocalDate = formatUtcMsInTimeZone(toMs, timeZone).date;
+    try {
+      const rawCaldav = await kernel.queryPrivateFreeBusy(botMailbox, fromLocalDate, toLocalDate);
+      caldavSynced = true;
+      for (const rawBlock of rawCaldav) {
+        const sanitized = PrivateFreeBusyBlockSchema.parse(rawBlock);
+        const bStartMs = zonedWallClockToUtcMs(
+          sanitized.date,
+          sanitized.startTime,
+          sanitized.timezone || timeZone,
+        );
+        const bEndMs = zonedWallClockToUtcMs(
+          sanitized.date,
+          sanitized.endTime,
+          sanitized.timezone || timeZone,
+        );
+        if (bStartMs === null || bEndMs === null || bEndMs <= bStartMs) continue;
+        if (bEndMs > fromMs && bStartMs < toMs) {
+          blocks.push({
+            startIso: new Date(bStartMs).toISOString(),
+            endIso: new Date(bEndMs).toISOString(),
+            status: sanitized.busyStatus,
+            source: 'caldav_freebusy',
+          });
+        }
+      }
+    } catch (err) {
+      caldavWarning = err instanceof Error ? err.message : 'CalDAV 忙闲查询暂不可达，已回退本地日程';
+    }
+  }
+
+  blocks.sort(
+    (a, b) =>
+      Date.parse(a.startIso) - Date.parse(b.startIso) ||
+      Date.parse(a.endIso) - Date.parse(b.endIso),
+  );
+  return { busyBlocks: blocks, caldavSynced, ...(caldavWarning ? { caldavWarning } : {}) };
+}
+
 function extractPerBotCredentialHeader(request: FastifyRequest): string | null {
   const explicitHeader = request.headers['x-bot-credential'];
   if (typeof explicitHeader === 'string' && explicitHeader.trim().length > 0) {
@@ -739,6 +1062,15 @@ async function syncBotInboundMessagesBestEffort(
         securityDetails: verification.securityDetails,
       };
       await store.saveMailThread(scope, newThread);
+      // V2.22: Reuse exact V2.16 inbound METHOD:REPLY / PARTSTAT RSVP sync core (<=256KiB, anti-spoof, organizer-bound, monotonic SEQUENCE/DTSTAMP)
+      await processInboundCalendarReplies({
+        store,
+        scope,
+        organizerEmail: bot.record.mailbox,
+        msg,
+        verification,
+        actorPrincipalId: `bot:${bot.record.id}`,
+      });
       await store.markInboundMessageSynced(scope, msg.rfc822MessageId);
     }
   } catch {
@@ -747,9 +1079,13 @@ async function syncBotInboundMessagesBestEffort(
 }
 
 export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayRouteDeps): void {
-  const { store, kernel, security } = deps;
+  const { store, kernel, security, idempotencyInProgressTtlMs } = deps;
   // ZERO hardcoded fallback secret — missing secret fails closed in legacy shared-secret mode!
   const configuredBotGatewaySecret = security.botGatewaySharedSecret?.trim() || '';
+  const isAutoSendLockedOnBoot = (): boolean =>
+    security.autoSendLockedOnBoot !== undefined
+      ? security.autoSendLockedOnBoot
+      : resolveAutoSendLockedOnBoot(process.env);
 
   const maxAttachmentDownloadBytes =
     deps.maxAttachmentDownloadBytes !== undefined
@@ -1870,7 +2206,7 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
 
       // Fail-closed restart auto-send lock: when BFF_AUTO_SEND_LOCKED_ON_BOOT=true,
       // block autonomous Bot external sends, persist draft for human review, and return HTTP 423.
-      if (security.autoSendLockedOnBoot) {
+      if (isAutoSendLockedOnBoot()) {
         const hasPendingAttachments = validatedAttachments.length > 0;
         const attachmentsNotice = hasPendingAttachments
           ? `本次请求携带的 ${validatedAttachments.length} 个附件未被外发也未落盘，人类负责人审核放行时请按需重新上传附件。`
@@ -2801,53 +3137,123 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
       });
     }
 
-    // 8. query_free_busy (preserved)
-    if (action === 'query_free_busy') {
-      const bounds = store.getCalendarWeekBounds();
-      const weekStart = params?.weekStart || bounds.weekStart;
-      const weekEnd = params?.weekStart ? addDaysIsoUtc(weekStart, 6) : bounds.weekEnd;
-      const workEvents = await store.listWorkCalendarEvents(botScope);
-      const candidateWindows = [
-        { date: addDaysIsoUtc(weekStart, 2), startTime: '10:00', endTime: '10:45' },
-        { date: addDaysIsoUtc(weekStart, 2), startTime: '14:00', endTime: '16:00' },
-        { date: addDaysIsoUtc(weekStart, 3), startTime: '10:00', endTime: '12:00' },
-        { date: addDaysIsoUtc(weekStart, 3), startTime: '14:00', endTime: '14:45' },
-      ];
-      const toMin = (hhmm: string) => {
-        const [h, m] = hhmm.split(':').map((n) => Number.parseInt(n, 10));
-        return (Number.isNaN(h) ? 0 : h) * 60 + (Number.isNaN(m) ? 0 : m);
-      };
-      const slots = candidateWindows.map((win) => {
-        const winStart = toMin(win.startTime);
-        const winEnd = toMin(win.endTime);
-        const overlapping = workEvents.filter((ev) => {
-          if (ev.date !== win.date) return false;
-          return toMin(ev.startTime) < winEnd && toMin(ev.endTime) > winStart;
+    // 8a. list_calendar_events (V2.22: real Bot-owned events & active invitations in [fromIso, toIso], span <= 90 days)
+    if (action === 'list_calendar_events') {
+      if (!params?.fromIso || !params?.toIso) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          blockedBy: 'missing_calendar_range',
+          message: 'list_calendar_events 必须提供必填 ISO 时间参数 fromIso 与 toIso',
         });
-        const confirmedBusy = overlapping.some(
-          (ev) => isPrivateFreeBusyBlock(ev) || ev.status === 'confirmed',
+      }
+
+      let fromDate: Date;
+      let toDate: Date;
+      try {
+        const range = validateStartAndEndIso(params.fromIso, params.toIso);
+        fromDate = range.startDate;
+        toDate = range.endDate;
+      } catch (err) {
+        const reason = err instanceof IcsValidationError ? err.reason : 'invalid_time_range';
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          blockedBy: reason,
+          message: err instanceof Error ? err.message : 'fromIso / toIso 时间范围非法',
+        });
+      }
+
+      const fromMs = fromDate.getTime();
+      const toMs = toDate.getTime();
+      if (toMs - fromMs > MAX_CALENDAR_QUERY_SPAN_MS) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          blockedBy: 'calendar_range_too_large',
+          message: `查询时间跨度不得超过 ${MAX_CALENDAR_QUERY_SPAN_DAYS} 天`,
+        });
+      }
+
+      const normalizedFromIso = fromDate.toISOString();
+      const normalizedToIso = toDate.toISOString();
+      const includeInvitations = params.includeInvitations ?? true;
+      const botMailbox = normalizeValidMailboxEmail(entity.record.mailbox) ?? '';
+
+      const rawWorkEvents = await store.listWorkCalendarEvents(botScope);
+      const events: Array<Record<string, unknown>> = [];
+
+      for (const ev of rawWorkEvents) {
+        if (!isWorkCalendarEventOwnedByBot(ev, entity)) continue;
+        const evStartMs = zonedWallClockToUtcMs(ev.date, ev.startTime, ev.timezone || 'Asia/Shanghai');
+        const evEndMs = zonedWallClockToUtcMs(ev.date, ev.endTime, ev.timezone || 'Asia/Shanghai');
+        if (evStartMs === null || evEndMs === null || evEndMs <= evStartMs) continue;
+        if (!(evEndMs > fromMs && evStartMs < toMs)) continue;
+        events.push({
+          eventId: ev.id,
+          source: 'work_calendar',
+          title: ev.title,
+          startIso: new Date(evStartMs).toISOString(),
+          endIso: new Date(evEndMs).toISOString(),
+          date: ev.date,
+          startTime: ev.startTime,
+          endTime: ev.endTime,
+          timeZone: ev.timezone,
+          status: ev.status,
+          imipPartstat: ev.imip_partstat,
+          confirmedStatus: ev.confirmed_status,
+          statusLabel: ev.statusLabel,
+          attendeeEmail: ev.attendeeEmail ?? null,
+          attendeeName: ev.attendeeName ?? null,
+          ownerBotId: ev.ownerBotId ?? null,
+          detail: ev.detail,
+        });
+      }
+
+      let invitationSummaries: Array<ReturnType<typeof toBotCalendarInvitationSummary>> = [];
+      if (includeInvitations && botMailbox) {
+        // P1-1 & P2-3: Deduplicate by ical_uid FIRST in store, paginate in 1000-row chunks, and exclude CANCEL/cancelled/failed so zero ghost events appear!
+        const latestInWindow = await listAllLatestCalendarInvitationsInWindow(
+          store,
+          botScope,
+          botMailbox,
+          normalizedFromIso,
+          normalizedToIso,
         );
-        const proposedOnly =
-          !confirmedBusy &&
-          overlapping.some(
-            (ev) => !isPrivateFreeBusyBlock(ev) && ev.status === 'proposed_pending',
-          );
-        // Bot gateway NEVER has human private-calendar authorization -> unscheduled slots MUST stay 'unknown' (NEVER 'available')!
-        const availability = confirmedBusy ? 'unavailable' : proposedOnly ? 'proposed' : 'unknown';
-        return {
-          date: win.date,
-          startTime: win.startTime,
-          endTime: win.endTime,
-          availability,
-          isConfirmedFree: false,
-          displayText:
-            availability === 'unavailable'
-              ? '不可用（已有日程）'
-              : availability === 'proposed'
-                ? '已有提议待确认'
-                : '可用性未知（外部/私人日历未授权，绝不视为空闲）',
-        };
+        const activeInvs = latestInWindow
+          .filter(
+            (inv) =>
+              inv.method !== 'CANCEL' && inv.status !== 'cancelled' && inv.status !== 'failed',
+          )
+          .sort((a, b) => Date.parse(a.startIso) - Date.parse(b.startIso));
+        invitationSummaries = activeInvs.map(toBotCalendarInvitationSummary);
+        for (const inv of activeInvs) {
+          events.push({
+            eventId: inv.invitationId,
+            invitationId: inv.invitationId,
+            icalUid: inv.icalUid,
+            sequence: inv.sequence,
+            method: inv.method,
+            source: 'calendar_invitation',
+            title: inv.title,
+            location: inv.location,
+            startIso: inv.startIso,
+            endIso: inv.endIso,
+            timeZone: inv.tzid,
+            status: inv.status,
+            rrule: inv.rrule ?? null,
+            organizerEmail: inv.organizerEmail,
+            attendeeCount: inv.attendees.length,
+            rsvpSummary: summarizeInvitationRsvp(inv),
+          });
+        }
+      }
+
+      events.sort((a, b) => {
+        const startDiff = Date.parse(String(a.startIso)) - Date.parse(String(b.startIso));
+        if (startDiff !== 0) return startDiff;
+        const endDiff = Date.parse(String(a.endIso)) - Date.parse(String(b.endIso));
+        if (endDiff !== 0) return endDiff;
+        return String(a.eventId).localeCompare(String(b.eventId));
       });
+
       return reply.code(200).send({
         allowed: true,
         action,
@@ -2857,14 +3263,1116 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         proxiedViaBff: true,
         directCredentialsExposed: false,
         result: {
+          fromIso: normalizedFromIso,
+          toIso: normalizedToIso,
+          botMailbox: entity.record.mailbox,
+          includeInvitations,
+          count: events.length,
+          events,
+          invitations: invitationSummaries,
+        },
+      });
+    }
+
+    // 8b. query_free_busy (V2.22: real dynamic busyBlocks & suggestedSlots, ZERO static hardcoded mock slots!)
+    if (action === 'query_free_busy') {
+      const requestedTz = params?.timeZone ?? params?.tzid ?? 'Asia/Shanghai';
+      let timeZone: string;
+      try {
+        timeZone = validateIanaTzid(requestedTz);
+      } catch (err) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          blockedBy: 'invalid_tzid',
+          message: err instanceof Error ? err.message : 'timeZone 不是合法的 IANA 时区标识',
+        });
+      }
+
+      const durationMinutes = params?.durationMinutes ?? 30;
+      let normalizedFromIso: string;
+      let normalizedToIso: string;
+      let weekStart: string;
+      let weekEnd: string;
+
+      if (params?.fromIso !== undefined || params?.toIso !== undefined) {
+        if (!params?.fromIso || !params?.toIso) {
+          return reply.code(400).send({
+            code: 'HTTP_ERROR',
+            blockedBy: 'missing_calendar_range',
+            message: 'query_free_busy 若指定时间范围，必须同时提供合法的 fromIso 与 toIso',
+          });
+        }
+        try {
+          const { startDate, endDate } = validateStartAndEndIso(params.fromIso, params.toIso);
+          if (endDate.getTime() - startDate.getTime() > MAX_CALENDAR_QUERY_SPAN_MS) {
+            return reply.code(400).send({
+              code: 'HTTP_ERROR',
+              blockedBy: 'calendar_range_too_large',
+              message: `忙闲查询时间跨度不得超过 ${MAX_CALENDAR_QUERY_SPAN_DAYS} 天`,
+            });
+          }
+          normalizedFromIso = startDate.toISOString();
+          normalizedToIso = endDate.toISOString();
+          weekStart = formatUtcMsInTimeZone(startDate.getTime(), timeZone).date;
+          weekEnd = formatUtcMsInTimeZone(endDate.getTime(), timeZone).date;
+        } catch (err) {
+          const reason = err instanceof IcsValidationError ? err.reason : 'invalid_time_range';
+          return reply.code(400).send({
+            code: 'HTTP_ERROR',
+            blockedBy: reason,
+            message: err instanceof Error ? err.message : 'fromIso / toIso 时间范围非法',
+          });
+        }
+      } else {
+        // Fallback when caller omits fromIso/toIso (e.g. legacy weekStart callers): derive exact UTC window from bounds
+        const bounds = store.getCalendarWeekBounds();
+        weekStart = params?.weekStart || bounds.weekStart;
+        weekEnd = params?.weekStart ? addDaysIsoUtc(weekStart, 6) : bounds.weekEnd;
+        const startMs = zonedWallClockToUtcMs(weekStart, '00:00', timeZone);
+        const endMs = zonedWallClockToUtcMs(weekEnd, '23:59', timeZone);
+        if (startMs === null || endMs === null || endMs <= startMs) {
+          return reply.code(400).send({
+            code: 'HTTP_ERROR',
+            blockedBy: 'invalid_time_range',
+            message: 'weekStart 日期格式无效（期望 YYYY-MM-DD）',
+          });
+        }
+        normalizedFromIso = new Date(startMs).toISOString();
+        normalizedToIso = new Date(endMs + 59_000).toISOString();
+      }
+
+      const { busyBlocks, caldavSynced, caldavWarning } = await collectBotRealBusyBlocks({
+        store,
+        kernel,
+        scope: botScope,
+        bot: entity,
+        fromIso: normalizedFromIso,
+        toIso: normalizedToIso,
+        timeZone,
+      });
+
+      const suggestedSlots = computeRealSuggestedSlots({
+        fromMs: Date.parse(normalizedFromIso),
+        toMs: Date.parse(normalizedToIso),
+        durationMinutes,
+        timeZone,
+        busyBlocks,
+      });
+
+      // Dynamic slots view combining real busy blocks + real non-conflicting slots (zero static mock!)
+      const busySlotViews = busyBlocks.map((b) => {
+        const sLocal = formatUtcMsInTimeZone(Date.parse(b.startIso), timeZone);
+        const eLocal = formatUtcMsInTimeZone(Date.parse(b.endIso), timeZone);
+        const availability = b.status === 'TENTATIVE' ? 'proposed' : 'unavailable';
+        return {
+          startIso: b.startIso,
+          endIso: b.endIso,
+          date: sLocal.date,
+          startTime: sLocal.time,
+          endTime: eLocal.time,
+          availability,
+          isConfirmedFree: false as const,
+          displayText:
+            availability === 'proposed' ? '已有提议待确认（隐藏标题）' : '不可用（已有日程，隐藏标题）',
+        };
+      });
+      const slots = [
+        ...busySlotViews,
+        ...suggestedSlots.map((s) => ({
+          startIso: s.startIso,
+          endIso: s.endIso,
+          date: s.date,
+          startTime: s.startTime,
+          endTime: s.endTime,
+          availability: s.availability,
+          isConfirmedFree: s.isConfirmedFree,
+          displayText: s.displayText,
+        })),
+      ].sort((a, b) => Date.parse(a.startIso) - Date.parse(b.startIso));
+
+      return reply.code(200).send({
+        allowed: true,
+        action,
+        authMode,
+        botId: entity.record.id,
+        fencingEpoch: entity.fencingEpoch,
+        proxiedViaBff: true,
+        directCredentialsExposed: false,
+        result: {
+          fromIso: normalizedFromIso,
+          toIso: normalizedToIso,
           weekStart,
           weekEnd,
-          timezone: 'GMT+8',
+          timeZone,
+          timezone: timeZone,
+          durationMinutes,
           inviteeEmail: params?.inviteeEmail,
           privateCalendarAuthorizedForBot: false,
           unknownNeverTreatedAsFree: true,
+          caldavSynced,
+          ...(caldavWarning ? { caldavWarning } : {}),
+          busyBlocks,
+          suggestedSlots,
           slots,
         },
+      });
+    }
+
+    // 8c. preview_calendar_invitation & confirm_calendar_invitation (V2.22: shared V2.16 RFC 5545/6047 core)
+    if (action === 'preview_calendar_invitation' || action === 'confirm_calendar_invitation') {
+      const organizerEmail = normalizeValidMailboxEmail(entity.record.mailbox);
+      if (!organizerEmail) {
+        return reply.code(409).send({
+          code: 'HTTP_ERROR',
+          blockedBy: 'invalid_bot_mailbox',
+          message: '当前 Bot 未配置合法的专属企业邮箱地址，无法发起日程邀约',
+        });
+      }
+      // Hard anti-impersonation redline: Bot may NEVER impersonate another human or peer Bot as organizer!
+      if (params?.organizerEmail !== undefined && params.organizerEmail.trim().length > 0) {
+        const requestedOrg = normalizeValidMailboxEmail(params.organizerEmail);
+        if (!requestedOrg || requestedOrg !== organizerEmail) {
+          return reply.code(403).send({
+            code: '403_FORBIDDEN',
+            blockedBy: 'organizer_impersonation_forbidden',
+            message: `单 Bot 最小权限拦截：严禁冒充他人邮箱（${params.organizerEmail}）作为组织者，仅允许使用当前认证 Bot 专属邮箱（${organizerEmail}）`,
+          });
+        }
+      }
+      const organizerName = sanitizeSenderDisplayName(
+        entity.record.businessCard?.displayName || entity.record.name,
+        organizerEmail,
+      );
+
+      type ResolvedBotInvitationPayload =
+        | {
+            ok: true;
+            mode: 'create' | 'update' | 'cancel';
+            method: CalendarInvitationMethod;
+            sourceInvitationId: string | null;
+            icalUid: string;
+            sequence: number;
+            title: string;
+            description: string;
+            location: string;
+            startIso: string;
+            endIso: string;
+            tzid: string;
+            rrule: string | null;
+            recurrenceId: string | null;
+            attendeeVisibility: CalendarInvitationAttendeeVisibility;
+            attendees: NormalizedInvitationAttendee[];
+          }
+        | {
+            ok: false;
+            status: 400 | 403 | 404 | 409;
+            code: string;
+            blockedBy: string;
+            message: string;
+          };
+
+      const resolveBotInvitationPayload = async (
+        isConfirm: boolean,
+      ): Promise<ResolvedBotInvitationPayload> => {
+        const mode = params?.mode ?? 'create';
+        let existingInv: CalendarInvitationEntity | null = null;
+        if (mode === 'update' || mode === 'cancel') {
+          if (!params?.invitationId) {
+            return {
+              ok: false,
+              status: 400,
+              code: 'HTTP_ERROR',
+              blockedBy: 'missing_invitation_id',
+              message: `mode=${mode} 必须提供目标邀约的 invitationId`,
+            };
+          }
+          existingInv = await store.getCalendarInvitationById(botScope, params.invitationId);
+          if (!existingInv) {
+            return {
+              ok: false,
+              status: 404,
+              code: '404_NOT_FOUND',
+              blockedBy: 'invitation_not_found',
+              message: '未在当前 Bot 三元隔离作用域内找到指定日程邀约',
+            };
+          }
+          if (!isCalendarInvitationOwnedByBot(existingInv, entity)) {
+            return {
+              ok: false,
+              status: 403,
+              code: '403_FORBIDDEN',
+              blockedBy: 'bot_calendar_ownership_mismatch',
+              message: '单 Bot 最小权限拦截：该日程邀约不属于当前认证 Bot，禁止改期或取消他人邀约',
+            };
+          }
+          if (params.icalUid && params.icalUid !== existingInv.icalUid) {
+            return {
+              ok: false,
+              status: 400,
+              code: 'HTTP_ERROR',
+              blockedBy: 'ical_uid_mismatch',
+              message: '传入的 icalUid 与目标 invitationId 绑定的 UID 不一致',
+            };
+          }
+        }
+
+        const rawTitle = params?.title !== undefined ? params.title : (existingInv?.title ?? '');
+        const rawLocation =
+          params?.location !== undefined ? params.location : (existingInv?.location ?? '');
+        const rawDescription =
+          params?.description !== undefined ? params.description : (existingInv?.description ?? '');
+        const rawStartIso = params?.startIso ?? existingInv?.startIso;
+        const rawEndIso = params?.endIso ?? existingInv?.endIso;
+        const rawTzid = params?.timeZone ?? params?.tzid ?? existingInv?.tzid ?? 'Asia/Shanghai';
+        const rawRrule =
+          params?.rrule !== undefined ? params.rrule : (existingInv?.rrule ?? null);
+        const rawRecurrenceId =
+          params?.recurrenceId !== undefined
+            ? params.recurrenceId
+            : (existingInv?.recurrenceId ?? null);
+        const rawAttendees =
+          params?.attendees !== undefined
+            ? params.attendees
+            : existingInv?.attendees.map((att) => ({
+                email: att.attendeeEmail,
+                name: att.attendeeName,
+                role: att.role,
+              }));
+
+        // Strict header / ICS text sanitization & anti-injection validation
+        if (!rawTitle || !rawTitle.trim()) {
+          return {
+            ok: false,
+            status: 400,
+            code: 'HTTP_ERROR',
+            blockedBy: 'invalid_ics_title',
+            message: '日程标题 title 不可为空',
+          };
+        }
+        if (!isValidMailSubject(rawTitle.trim(), MAX_INVITATION_TITLE_LENGTH)) {
+          return {
+            ok: false,
+            status: 400,
+            code: 'HTTP_ERROR',
+            blockedBy: 'invalid_ics_title',
+            message: `日程标题长度不得超过 ${MAX_INVITATION_TITLE_LENGTH} 字符且严禁包含换行符或控制字符`,
+          };
+        }
+        if (
+          rawLocation.length > MAX_INVITATION_LOCATION_LENGTH ||
+          /[\x00-\x1f\x7f]/.test(rawLocation)
+        ) {
+          return {
+            ok: false,
+            status: 400,
+            code: 'HTTP_ERROR',
+            blockedBy: 'invalid_ics_location',
+            message: `日程地点 location 长度不得超过 ${MAX_INVITATION_LOCATION_LENGTH} 字符且严禁包含换行符或控制字符`,
+          };
+        }
+        if (rawDescription.length > MAX_INVITATION_DESCRIPTION_LENGTH) {
+          return {
+            ok: false,
+            status: 400,
+            code: 'HTTP_ERROR',
+            blockedBy: 'invalid_ics_description',
+            message: `日程说明 description 长度不得超过 ${MAX_INVITATION_DESCRIPTION_LENGTH} 字符`,
+          };
+        }
+        if (!rawStartIso || !rawEndIso) {
+          return {
+            ok: false,
+            status: 400,
+            code: 'HTTP_ERROR',
+            blockedBy: 'invalid_time_range',
+            message: '日程邀约必须提供合法的 startIso 与 endIso',
+          };
+        }
+        if (!rawAttendees || rawAttendees.length === 0) {
+          return {
+            ok: false,
+            status: 400,
+            code: 'HTTP_ERROR',
+            blockedBy: 'invalid_attendees',
+            message: '日程邀约必须提供至少 1 位参会人（attendees 不可为空）',
+          };
+        }
+        for (const att of rawAttendees) {
+          if (
+            att.name !== undefined &&
+            (att.name.length > MAX_INVITATION_ATTENDEE_NAME_LENGTH ||
+              /[\x00-\x1f\x7f]/.test(att.name))
+          ) {
+            return {
+              ok: false,
+              status: 400,
+              code: 'HTTP_ERROR',
+              blockedBy: 'invalid_attendee_name',
+              message: `参会人姓名长度不得超过 ${MAX_INVITATION_ATTENDEE_NAME_LENGTH} 字符且严禁包含换行符或控制字符`,
+            };
+          }
+        }
+
+        let attendees: NormalizedInvitationAttendee[];
+        let icalUid: string;
+        let tzid: string;
+        let normalizedStartIso: string;
+        let normalizedEndIso: string;
+        let normalizedRrule: string | null;
+        let normalizedRecurrenceId: string | null;
+        try {
+          assertNoIllegalControlChars(rawDescription, 'description');
+          attendees = normalizeAndDedupeAttendees(rawAttendees);
+          if (existingInv) {
+            icalUid = existingInv.icalUid;
+          } else {
+            if (isConfirm && !params?.icalUid) {
+              return {
+                ok: false,
+                status: 400,
+                code: 'HTTP_ERROR',
+                blockedBy: 'missing_ical_uid',
+                message: 'confirm_calendar_invitation 在 create 模式下必须携带 preview 返回的 icalUid',
+              };
+            }
+            icalUid = validateOrGenerateIcalUid(params?.icalUid);
+          }
+          tzid = validateIanaTzid(rawTzid);
+          const { startDate, endDate } = validateStartAndEndIso(rawStartIso, rawEndIso);
+          normalizedStartIso = startDate.toISOString();
+          normalizedEndIso = endDate.toISOString();
+          normalizedRrule = rawRrule ? validateRrule(rawRrule) : null;
+          normalizedRecurrenceId = rawRecurrenceId ? validateRecurrenceId(rawRecurrenceId) : null;
+        } catch (err) {
+          const reason = err instanceof IcsValidationError ? err.reason : 'invalid_ics_params';
+          return {
+            ok: false,
+            status: 400,
+            code: 'HTTP_ERROR',
+            blockedBy: reason,
+            message: err instanceof Error ? err.message : '日程 ICS 参数校验失败',
+          };
+        }
+
+        const latest = await store.getLatestCalendarInvitationByUidInScope(botScope, icalUid);
+        if (latest && normalizeValidMailboxEmail(latest.organizerEmail) !== organizerEmail) {
+          return {
+            ok: false,
+            status: 403,
+            code: '403_FORBIDDEN',
+            blockedBy: 'bot_calendar_ownership_mismatch',
+            message: '单 Bot 最小权限拦截：该 icalUid 归属其他成员或其他 Bot，禁止越权覆盖',
+          };
+        }
+
+        const resolvedSequence =
+          params?.sequence !== undefined ? params.sequence : latest ? latest.sequence + 1 : 0;
+        if (latest && resolvedSequence <= latest.sequence) {
+          return {
+            ok: false,
+            status: 409,
+            code: '409_CONFLICT',
+            blockedBy: 'sequence_conflict',
+            message: `日程 UID「${icalUid}」当前最新版本为 SEQUENCE=${latest.sequence}，新邀约版本号必须严格递增（期望 >= ${latest.sequence + 1}）`,
+          };
+        }
+
+        return {
+          ok: true,
+          mode,
+          method: mode === 'cancel' ? 'CANCEL' : 'REQUEST',
+          sourceInvitationId: existingInv?.invitationId ?? null,
+          icalUid,
+          sequence: resolvedSequence,
+          title: rawTitle.trim(),
+          description: rawDescription,
+          location: rawLocation.trim(),
+          startIso: normalizedStartIso,
+          endIso: normalizedEndIso,
+          tzid,
+          rrule: normalizedRrule,
+          recurrenceId: normalizedRecurrenceId,
+          attendeeVisibility: params?.attendeeVisibility ?? 'isolated',
+          attendees,
+        };
+      };
+
+      if (action === 'preview_calendar_invitation') {
+        const resolved = await resolveBotInvitationPayload(false);
+        if (!resolved.ok) {
+          return reply.code(resolved.status).send({
+            code: resolved.code,
+            blockedBy: resolved.blockedBy,
+            reason: resolved.blockedBy,
+            message: resolved.message,
+          });
+        }
+
+        const classifiedAttendees = await classifyInvitationAttendees(
+          store,
+          botScope,
+          resolved.attendees,
+        );
+        const internalAttendeeCount = classifiedAttendees.filter((a) => !a.isExternal).length;
+        const externalAttendeeCount = classifiedAttendees.length - internalAttendeeCount;
+
+        let icsPreview: string;
+        try {
+          icsPreview = buildCalendarInvitationIcs({
+            icalUid: resolved.icalUid,
+            sequence: resolved.sequence,
+            method: resolved.method,
+            title: resolved.title,
+            description: resolved.description,
+            location: resolved.location,
+            startIso: resolved.startIso,
+            endIso: resolved.endIso,
+            tzid: resolved.tzid,
+            rrule: resolved.rrule,
+            recurrenceId: resolved.recurrenceId,
+            organizerEmail,
+            organizerName,
+            attendees: resolved.attendees,
+          });
+        } catch (err) {
+          const reason = err instanceof IcsValidationError ? err.reason : 'invalid_ics_params';
+          return reply.code(400).send({
+            code: 'HTTP_ERROR',
+            blockedBy: reason,
+            reason,
+            message: err instanceof Error ? err.message : '生成 RFC 5545 ICS 预览失败',
+          });
+        }
+
+        const firstExternal = classifiedAttendees.find((a) => a.isExternal);
+        const isolatedExternalIcsSample =
+          resolved.attendeeVisibility === 'isolated' && firstExternal
+            ? buildCalendarInvitationIcs({
+                icalUid: resolved.icalUid,
+                sequence: resolved.sequence,
+                method: resolved.method,
+                title: resolved.title,
+                description: resolved.description,
+                location: resolved.location,
+                startIso: resolved.startIso,
+                endIso: resolved.endIso,
+                tzid: resolved.tzid,
+                rrule: resolved.rrule,
+                recurrenceId: resolved.recurrenceId,
+                organizerEmail,
+                organizerName,
+                attendees: [
+                  {
+                    email: firstExternal.email,
+                    name: firstExternal.name,
+                    role: firstExternal.role,
+                  },
+                ],
+              })
+            : null;
+
+        const previewDigest = computeCalendarInvitationPreviewDigest({
+          icalUid: resolved.icalUid,
+          sequence: resolved.sequence,
+          method: resolved.method,
+          title: resolved.title,
+          description: resolved.description,
+          location: resolved.location,
+          startIso: resolved.startIso,
+          endIso: resolved.endIso,
+          tzid: resolved.tzid,
+          rrule: resolved.rrule,
+          recurrenceId: resolved.recurrenceId,
+          organizerEmail,
+          organizerName,
+          attendeeVisibility: resolved.attendeeVisibility,
+          attendees: resolved.attendees,
+        });
+
+        const { busyBlocks: conflicts } =
+          resolved.mode === 'cancel'
+            ? { busyBlocks: [] as RealBusyBlock[] }
+            : await collectBotRealBusyBlocks({
+                store,
+                kernel,
+                scope: botScope,
+                bot: entity,
+                fromIso: resolved.startIso,
+                toIso: resolved.endIso,
+                timeZone: resolved.tzid,
+                excludeIcalUid: resolved.mode === 'update' ? resolved.icalUid : undefined,
+              });
+
+        const riskMatch = `${resolved.title}\n${resolved.description}\n${resolved.location}`.match(
+          BOT_HIGH_RISK_COMMITMENT_REGEX,
+        );
+        const willBeBlockedByAutoSendLock =
+          isAutoSendLockedOnBoot() && externalAttendeeCount > 0;
+
+        const visibilityDesc =
+          resolved.attendeeVisibility === 'shared'
+            ? '共享名单模式（所有参会人可见完整受邀名单）'
+            : '隐私隔离模式（外部参会人仅见组织者与本人，零泄露内部员工或其他外部受邀人）';
+        const previewSummary =
+          `${resolved.method === 'CANCEL' ? '取消会议' : resolved.mode === 'update' ? '更新日程邀约' : '发起日程邀约'}「${resolved.title}」` +
+          `（${resolved.startIso} ~ ${resolved.endIso}，时区 ${resolved.tzid}，SEQUENCE=${resolved.sequence}）：` +
+          `共 ${classifiedAttendees.length} 位参会人（本企业内部 ${internalAttendeeCount} 人，外部邮箱 ${externalAttendeeCount} 人），` +
+          `组织者 ${organizerName} <${organizerEmail}>，可见性：${visibilityDesc}。`;
+
+        return reply.code(200).send({
+          allowed: true,
+          action,
+          authMode,
+          botId: entity.record.id,
+          fencingEpoch: entity.fencingEpoch,
+          proxiedViaBff: true,
+          directCredentialsExposed: false,
+          result: {
+            mode: resolved.mode,
+            method: resolved.method,
+            invitationId: resolved.sourceInvitationId,
+            icalUid: resolved.icalUid,
+            sequence: resolved.sequence,
+            title: resolved.title,
+            description: resolved.description,
+            location: resolved.location,
+            startIso: resolved.startIso,
+            endIso: resolved.endIso,
+            timeZone: resolved.tzid,
+            tzid: resolved.tzid,
+            rrule: resolved.rrule,
+            recurrenceId: resolved.recurrenceId,
+            organizerEmail,
+            organizerName,
+            attendeeVisibility: resolved.attendeeVisibility,
+            attendees: classifiedAttendees.map((a) => ({
+              email: a.email,
+              name: a.name,
+              role: a.role,
+              optional: a.role === 'OPT-PARTICIPANT',
+              isExternal: a.isExternal,
+            })),
+            internalAttendeeCount,
+            externalAttendeeCount,
+            hasConflicts: conflicts.length > 0,
+            conflicts,
+            willBeBlockedByAutoSendLock,
+            highRiskTriggeredPhrase: riskMatch?.[0] ?? null,
+            previewSummary,
+            icsPreview,
+            ...(isolatedExternalIcsSample ? { isolatedExternalIcsSample } : {}),
+            previewDigest,
+          },
+        });
+      }
+
+      // confirm_calendar_invitation: mandatory idempotencyKey + atomic slot + timingSafe previewDigest + FK-safe principalId + 423 lock + Stalwart JMAP iMIP delivery
+      const parsedHeaderIdem = parseIdempotencyKeyHeader(request);
+      if (!parsedHeaderIdem.ok) {
+        return reply.code(parsedHeaderIdem.status).send({
+          code: parsedHeaderIdem.code,
+          blockedBy: parsedHeaderIdem.reason,
+          reason: parsedHeaderIdem.reason,
+          message: parsedHeaderIdem.message,
+        });
+      }
+      const parsedParamIdem = validateIdempotencyKeyValue(params?.idempotencyKey);
+      if (!parsedParamIdem.ok) {
+        return reply.code(parsedParamIdem.status).send({
+          code: parsedParamIdem.code,
+          blockedBy: parsedParamIdem.reason,
+          reason: parsedParamIdem.reason,
+          message: parsedParamIdem.message,
+        });
+      }
+      if (
+        parsedHeaderIdem.key &&
+        parsedParamIdem.key &&
+        parsedHeaderIdem.key !== parsedParamIdem.key
+      ) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          blockedBy: 'idempotency_key_mismatch',
+          reason: 'idempotency_key_mismatch',
+          message: '请求头 Idempotency-Key 与 params.idempotencyKey 不一致',
+        });
+      }
+      const effectiveIdempotencyKey = parsedParamIdem.key ?? parsedHeaderIdem.key;
+      if (!effectiveIdempotencyKey) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          blockedBy: 'missing_idempotency_key',
+          reason: 'missing_idempotency_key',
+          message: 'confirm_calendar_invitation 必须提供非空规范的 idempotencyKey 以防止重复外发',
+        });
+      }
+
+      const providedDigest = params?.previewDigest?.trim() ?? '';
+      if (!HEX_SHA256_RE.test(providedDigest.toLowerCase())) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          blockedBy: 'invalid_preview_digest',
+          reason: 'invalid_preview_digest',
+          message: 'confirm_calendar_invitation 必须提供由 preview_calendar_invitation 返回的 64 位 SHA-256 previewDigest',
+        });
+      }
+
+      // Acquire atomic BFF-wide idempotency slot (internal_idempotency_keys) with beforeStaleTakeover self-healing replay
+      const confirmRouteKey = `POST:/api/v1/internal/bot-gateway/execute#confirm_calendar_invitation:${entity.record.id}`;
+      const idempotencyBodySnapshot = {
+        mode: params?.mode ?? 'create',
+        invitationId: params?.invitationId ?? null,
+        icalUid: params?.icalUid ?? null,
+        sequence: params?.sequence ?? null,
+        title: params?.title ?? null,
+        description: params?.description ?? null,
+        location: params?.location ?? null,
+        startIso: params?.startIso ?? null,
+        endIso: params?.endIso ?? null,
+        timeZone: params?.timeZone ?? params?.tzid ?? null,
+        rrule: params?.rrule ?? null,
+        recurrenceId: params?.recurrenceId ?? null,
+        attendees: params?.attendees ?? null,
+        attendeeVisibility: params?.attendeeVisibility ?? 'isolated',
+        previewDigest: providedDigest.toLowerCase(),
+        approvalRef: params?.approvalRef ?? null,
+      };
+
+      const idemSlot = await acquireIdempotencySlot({
+        store,
+        scope: botScope,
+        request,
+        reply,
+        routeKey: confirmRouteKey,
+        body: idempotencyBodySnapshot,
+        explicitKey: effectiveIdempotencyKey,
+        inProgressTtlMs: idempotencyInProgressTtlMs,
+        beforeStaleTakeover: async () => {
+          const existingInv = await store.findCalendarInvitationByIdempotencyKey(
+            botScope,
+            effectiveIdempotencyKey,
+          );
+          if (!existingInv || !isCalendarInvitationOwnedByBot(existingInv, entity)) {
+            return null;
+          }
+          if (existingInv.status === 'preview') {
+            return { inProgress: true };
+          }
+          return {
+            statusCode: 200,
+            body: {
+              allowed: true,
+              action,
+              authMode,
+              botId: entity.record.id,
+              fencingEpoch: entity.fencingEpoch,
+              proxiedViaBff: true,
+              directCredentialsExposed: false,
+              result: toBotCalendarInvitationDetail(existingInv),
+            },
+          };
+        },
+      });
+      if (idemSlot.handled) {
+        return;
+      }
+      const claim = idemSlot.claim;
+
+      try {
+        const resolved = await resolveBotInvitationPayload(true);
+        if (!resolved.ok) {
+          return reply.code(resolved.status).send({
+            code: resolved.code,
+            blockedBy: resolved.blockedBy,
+            reason: resolved.blockedBy,
+            message: resolved.message,
+          });
+        }
+
+        // Server-side previewDigest recomputation + constant-time timingSafeEqual check
+        const expectedDigest = computeCalendarInvitationPreviewDigest({
+          icalUid: resolved.icalUid,
+          sequence: resolved.sequence,
+          method: resolved.method,
+          title: resolved.title,
+          description: resolved.description,
+          location: resolved.location,
+          startIso: resolved.startIso,
+          endIso: resolved.endIso,
+          tzid: resolved.tzid,
+          rrule: resolved.rrule,
+          recurrenceId: resolved.recurrenceId,
+          organizerEmail,
+          organizerName,
+          attendeeVisibility: resolved.attendeeVisibility,
+          attendees: resolved.attendees,
+        });
+
+        if (!timingSafeHexEqual(expectedDigest, providedDigest)) {
+          return reply.code(409).send({
+            code: '409_CONFLICT',
+            blockedBy: 'preview_digest_mismatch',
+            reason: 'preview_digest_mismatch',
+            message:
+              '日程预览摘要校验失败：检测到预览后参会人、可见性、时间或日程内容被修改，请重新执行 preview_calendar_invitation 获取最新 previewDigest',
+          });
+        }
+
+        const classifiedAttendees = await classifyInvitationAttendees(
+          store,
+          botScope,
+          resolved.attendees,
+        );
+        const internalAttendeeCount = classifiedAttendees.filter((a) => !a.isExternal).length;
+        const externalAttendeeCount = classifiedAttendees.length - internalAttendeeCount;
+
+        // Compatibility with BFF_AUTO_SEND_LOCKED_ON_BOOT: fail-closed HTTP 423 when external attendees present
+        if (isAutoSendLockedOnBoot() && externalAttendeeCount > 0) {
+          await store.appendAuditEvent({
+            scope: botScope,
+            actorPrincipalId: `bot:${entity.record.id}`,
+            eventType: 'bot_gateway.confirm_calendar_invitation.blocked_auto_send_locked',
+            resourceType: 'calendar_invitation',
+            resourceId: resolved.icalUid,
+            payload: {
+              botId: entity.record.id,
+              organizerEmail,
+              method: resolved.method,
+              mode: resolved.mode,
+              internalAttendeeCount,
+              externalAttendeeCount,
+            },
+          });
+          return reply.code(423).send({
+            code: 'HTTP_ERROR',
+            blockedBy: 'auto_send_locked_on_boot',
+            reason: 'auto_send_locked_on_boot',
+            message:
+              '已启用启动期自动外发锁（BFF_AUTO_SEND_LOCKED_ON_BOOT），已 fail-closed 拦截含外部参会人的自主日程邀约；同企业纯内部邀约不受影响',
+          });
+        }
+
+        // High-risk commitment phrase guardrail (reuses BOT_HIGH_RISK_COMMITMENT_REGEX)
+        const riskMatch = `${resolved.title}\n${resolved.description}\n${resolved.location}`.match(
+          BOT_HIGH_RISK_COMMITMENT_REGEX,
+        );
+        if (riskMatch) {
+          const triggeredPhrase = riskMatch[0];
+          await store.appendAuditEvent({
+            scope: botScope,
+            actorPrincipalId: `bot:${entity.record.id}`,
+            eventType: 'bot_gateway.confirm_calendar_invitation.blocked_by_risk_policy',
+            resourceType: 'calendar_invitation',
+            resourceId: resolved.icalUid,
+            payload: {
+              botId: entity.record.id,
+              organizerEmail,
+              method: resolved.method,
+              mode: resolved.mode,
+              triggeredPhrase,
+              attendeeCount: classifiedAttendees.length,
+            },
+          });
+          return reply.code(422).send({
+            code: 'HTTP_ERROR',
+            blockedBy: 'high_risk_commitment_blocked',
+            blockedByRiskPolicy: true,
+            triggeredPhrase,
+            message: `日程邀约命中高危承诺/资金账号变更风控护栏（「${triggeredPhrase}」），已 fail-closed 拦截外发`,
+          });
+        }
+
+        // Re-verify Bot lifecycle, fencingEpoch, and kernel mailbox identity immediately before delivery
+        const latestBot = await store.getBotByIdGlobal(entity.record.id);
+        if (
+          !latestBot ||
+          latestBot.record.status !== 'active' ||
+          latestBot.fencingEpoch !== entity.fencingEpoch
+        ) {
+          return reply.code(403).send({
+            code: '403_FORBIDDEN',
+            blockedBy: 'bot_lifecycle_not_active',
+            message: '发邀前二次代际核验检测到该 Bot 已被停用或代际变更，已毫秒级阻断投递',
+          });
+        }
+
+        const recheck = await kernel.providerRecheck(organizerEmail);
+        if (
+          !recheck.ok &&
+          (recheck.detail.includes('尚未开通') || recheck.detail.includes('JMAP Identity'))
+        ) {
+          return reply.code(422).send({
+            code: 'HTTP_ERROR',
+            blockedBy: 'sender_identity_not_found',
+            reason: 'sender_identity_not_found',
+            message: `当前协作 Bot 邮箱（${organizerEmail}）尚未在企业邮局开通有效发件身份，无法投递日程邀约`,
+          });
+        }
+
+        // PG16 FK zero-migration compatibility: resolve real active `principals.principal_id` (NEVER write `bot:*`)
+        const ownerPrincipalId = await resolveBotDraftPrincipalId(
+          botScope,
+          entity,
+          credentialIssuedBy,
+        );
+        if (!ownerPrincipalId) {
+          return reply.code(409).send({
+            code: 'HTTP_ERROR',
+            blockedBy: 'calendar_owner_principal_unavailable',
+            reason: 'calendar_owner_principal_unavailable',
+            message:
+              '当前租户/法人作用域内缺少有效活跃主体 principal_id，已 fail-closed 拦截日程邀约落库',
+          });
+        }
+
+        // Validate ICS buildability up front before persisting to DB
+        let sharedIcsContent: string;
+        try {
+          sharedIcsContent = buildCalendarInvitationIcs({
+            icalUid: resolved.icalUid,
+            sequence: resolved.sequence,
+            method: resolved.method,
+            title: resolved.title,
+            description: resolved.description,
+            location: resolved.location,
+            startIso: resolved.startIso,
+            endIso: resolved.endIso,
+            tzid: resolved.tzid,
+            rrule: resolved.rrule,
+            recurrenceId: resolved.recurrenceId,
+            organizerEmail,
+            organizerName,
+            attendees: resolved.attendees,
+          });
+        } catch (err) {
+          const reason = err instanceof IcsValidationError ? err.reason : 'invalid_ics_params';
+          return reply.code(400).send({
+            code: 'HTTP_ERROR',
+            blockedBy: reason,
+            reason,
+            message: err instanceof Error ? err.message : '生成 RFC 5545 ICS 失败',
+          });
+        }
+
+        const nowIso = new Date().toISOString();
+        const invitationId = `calinv_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+
+        // Transactional persistence with monotonic SEQUENCE enforcement (reusing 008 calendar_invitations)
+        const createRes = await store.createCalendarInvitationTransactional({
+          invitationId,
+          tenantId: botScope.tenantId,
+          legalEntityId: botScope.legalEntityId,
+          projectId: botScope.projectId,
+          principalId: ownerPrincipalId,
+          organizerEmail,
+          organizerName,
+          icalUid: resolved.icalUid,
+          sequence: resolved.sequence,
+          method: resolved.method,
+          title: resolved.title,
+          description: resolved.description,
+          location: resolved.location,
+          startIso: resolved.startIso,
+          endIso: resolved.endIso,
+          tzid: resolved.tzid,
+          rrule: resolved.rrule,
+          recurrenceId: resolved.recurrenceId,
+          previewDigest: expectedDigest,
+          approvalRef: params?.approvalRef ?? null,
+          idempotencyKey: effectiveIdempotencyKey,
+          status: 'preview',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          attendees: classifiedAttendees.map((att) => ({
+            invitationId,
+            tenantId: botScope.tenantId,
+            legalEntityId: botScope.legalEntityId,
+            projectId: botScope.projectId,
+            attendeeEmail: att.email,
+            attendeeName: att.name,
+            role: att.role,
+            isExternal: att.isExternal,
+            deliveryStatus: 'pending',
+            deliveryError: null,
+            rfcMessageId: null,
+            partstat: 'NEEDS-ACTION',
+            replySequence: -1,
+            replyComment: null,
+            repliedAt: null,
+            replyMessageId: null,
+            updatedAt: nowIso,
+          })),
+        });
+
+        if (!createRes.ok) {
+          return reply.code(409).send({
+            code: '409_CONFLICT',
+            blockedBy: createRes.reason,
+            reason: createRes.reason,
+            ...(createRes.latestSequence !== undefined
+              ? { latestSequence: createRes.latestSequence }
+              : {}),
+            message: createRes.message,
+          });
+        }
+
+        // Deliver real RFC 5545/6047 multipart/alternative + text/calendar MIME emails via shared V2.16 core
+        const { finalStatus, sentCount, identityNotFoundCount, deliveryUpdates } =
+          await deliverCalendarInvitationBatch({
+            kernel,
+            invitationId,
+            icalUid: resolved.icalUid,
+            sequence: resolved.sequence,
+            method: resolved.method,
+            title: resolved.title,
+            description: resolved.description,
+            location: resolved.location,
+            startIso: resolved.startIso,
+            endIso: resolved.endIso,
+            tzid: resolved.tzid,
+            rrule: resolved.rrule,
+            recurrenceId: resolved.recurrenceId,
+            organizerEmail,
+            organizerName,
+            attendeeVisibility: resolved.attendeeVisibility,
+            classifiedAttendees,
+            sharedIcsContent,
+          });
+
+        const updatedEntity = await store.updateCalendarInvitationDeliveryResult(
+          botScope,
+          invitationId,
+          {
+            status: finalStatus,
+            attendees: deliveryUpdates,
+          },
+        );
+
+        if (sentCount === 0 && identityNotFoundCount === classifiedAttendees.length) {
+          return reply.code(422).send({
+            code: 'HTTP_ERROR',
+            blockedBy: 'sender_identity_not_found',
+            reason: 'sender_identity_not_found',
+            message: `当前发件邮箱（${organizerEmail}）尚未开通企业邮局发件身份，无法投递日程邀约`,
+          });
+        }
+
+        // Metadata-only audit event (ZERO title/description/location/attendee-email leakage)
+        await store.appendAuditEvent({
+          scope: botScope,
+          actorPrincipalId: `bot:${entity.record.id}`,
+          eventType: 'bot_gateway.confirm_calendar_invitation',
+          resourceType: 'calendar_invitation',
+          resourceId: invitationId,
+          payload: {
+            botId: entity.record.id,
+            icalUid: resolved.icalUid,
+            sequence: resolved.sequence,
+            method: resolved.method,
+            mode: resolved.mode,
+            status: finalStatus,
+            organizerEmail,
+            attendeeVisibility: resolved.attendeeVisibility,
+            attendeeCount: classifiedAttendees.length,
+            internalAttendeeCount,
+            externalAttendeeCount,
+            sentCount,
+            failedCount: classifiedAttendees.length - sentCount,
+          },
+        });
+
+        const envelope = {
+          allowed: true,
+          action,
+          authMode,
+          botId: entity.record.id,
+          fencingEpoch: entity.fencingEpoch,
+          proxiedViaBff: true,
+          directCredentialsExposed: false,
+          result: toBotCalendarInvitationDetail(updatedEntity ?? createRes.invitation),
+        };
+        await claim?.complete(200, envelope);
+        return reply.code(200).send(envelope);
+      } finally {
+        await claim?.release();
+      }
+    }
+
+    // 8d. list_calendar_invitations (V2.22: paginated list strictly scoped to current Bot organizer)
+    if (action === 'list_calendar_invitations') {
+      const botMailbox = normalizeValidMailboxEmail(entity.record.mailbox) ?? '';
+      const limit = params?.limit ?? 20;
+      const offset = params?.offset ?? 0;
+      const page = await store.listCalendarInvitationsByOrganizer(botScope, botMailbox, {
+        status: params?.status,
+        limit,
+        offset,
+      });
+      const hasMore = offset + page.items.length < page.total;
+      const nextOffset = hasMore ? offset + page.items.length : null;
+      return reply.code(200).send({
+        allowed: true,
+        action,
+        authMode,
+        botId: entity.record.id,
+        fencingEpoch: entity.fencingEpoch,
+        proxiedViaBff: true,
+        directCredentialsExposed: false,
+        result: {
+          count: page.items.length,
+          total: page.total,
+          offset,
+          limit,
+          hasMore,
+          nextOffset,
+          invitations: page.items.map(toBotCalendarInvitationDetail),
+        },
+      });
+    }
+
+    // 8e. get_calendar_invitation (V2.22: strict ownership check + optional inbound RSVP sync)
+    if (action === 'get_calendar_invitation') {
+      const invitationId = params?.invitationId;
+      if (!invitationId) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          blockedBy: 'missing_invitation_id',
+          message: 'get_calendar_invitation 必须提供 params.invitationId',
+        });
+      }
+
+      const invitation = await store.getCalendarInvitationById(botScope, invitationId);
+      if (!invitation) {
+        return reply.code(404).send({
+          code: '404_NOT_FOUND',
+          blockedBy: 'invitation_not_found',
+          message: '未在当前 Bot 三元隔离作用域内找到指定日程邀约',
+        });
+      }
+      if (!isCalendarInvitationOwnedByBot(invitation, entity)) {
+        return reply.code(403).send({
+          code: '403_FORBIDDEN',
+          blockedBy: 'bot_calendar_ownership_mismatch',
+          message: '单 Bot 最小权限拦截：该日程邀约不属于当前认证 Bot，禁止越权读取他人邀约与参会回执',
+        });
+      }
+
+      const syncReplies = params?.syncReplies ?? true;
+      let latest = invitation;
+      if (syncReplies) {
+        await syncBotInboundMessagesBestEffort(store, kernel, botScope, entity);
+        latest = (await store.getCalendarInvitationById(botScope, invitationId)) ?? invitation;
+      }
+
+      return reply.code(200).send({
+        allowed: true,
+        action,
+        authMode,
+        botId: entity.record.id,
+        fencingEpoch: entity.fencingEpoch,
+        proxiedViaBff: true,
+        directCredentialsExposed: false,
+        result: toBotCalendarInvitationDetail(latest),
       });
     }
 

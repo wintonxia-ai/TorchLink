@@ -168,6 +168,7 @@ export async function createBffServer(
     security,
     maxAttachmentDownloadBytes: options.maxAttachmentDownloadBytes,
     attachmentDownloadRateLimitPerMin: options.attachmentDownloadRateLimitPerMin,
+    idempotencyInProgressTtlMs: options.idempotencyInProgressTtlMs,
   });
   registerAiRoutes(app, { store, security, fetchImpl: options.aiFetchImpl });
   await registerInboundWebhookRoutes(app, { store, config: options.inboundWebhook });

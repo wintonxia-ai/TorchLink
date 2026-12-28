@@ -1755,4 +1755,123 @@ describe('PgBffStore Complete Parameterized SQL Coverage (Zero Unimplemented Met
       ),
     ).toBe(false);
   });
+
+  it('V2.22: listCalendarInvitationsByOrganizer executes parameterized triple-isolated SQL against 008 calendar_invitations/calendar_invitation_attendees with zero SQL migrations', async () => {
+    const nowIso = '2027-01-15T02:00:00.000Z';
+    const invRow = {
+      invitation_id: 'calinv_pg_v222_1',
+      tenant_id: scope.tenantId,
+      legal_entity_id: scope.legalEntityId,
+      project_id: scope.projectId,
+      principal_id: 'prn_real_human_owner',
+      organizer_email: 'growth-a@company.example',
+      organizer_name: '商务增长官A',
+      ical_uid: 'tl-ics-v222@company.example',
+      sequence: 0,
+      method: 'REQUEST',
+      title: 'PG V2.22 日程邀约',
+      description: '零迁移验证',
+      location: '线上会议室',
+      start_iso: '2027-01-15T02:00:00.000Z',
+      end_iso: '2027-01-15T03:00:00.000Z',
+      tzid: 'Asia/Shanghai',
+      rrule: null,
+      recurrence_id: null,
+      preview_digest: 'b'.repeat(64),
+      approval_ref: null,
+      idempotency_key: 'idem-v222-pg-1',
+      status: 'sent',
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+    const attRow = {
+      invitation_id: 'calinv_pg_v222_1',
+      tenant_id: scope.tenantId,
+      legal_entity_id: scope.legalEntityId,
+      project_id: scope.projectId,
+      attendee_email: 'guest@external.example',
+      attendee_name: '外部嘉宾',
+      role: 'REQ-PARTICIPANT',
+      is_external: true,
+      delivery_status: 'sent',
+      delivery_error: null,
+      rfc_message_id: '<tl-ics-v222-0@company.example>',
+      partstat: 'ACCEPTED',
+      reply_sequence: 0,
+      reply_comment: '准时参加',
+      replied_at: nowIso,
+      reply_message_id: '<reply-v222@external.example>',
+      updated_at: nowIso,
+    };
+
+    const { pool, queries } = createMockPgPool((sql) => {
+      if (sql.includes('SELECT COUNT(*)::int AS total FROM')) {
+        return { rows: [{ total: 1 }], rowCount: 1 };
+      }
+      if (sql.includes('SELECT * FROM ( SELECT DISTINCT ON (ical_uid)')) {
+        return { rows: [invRow], rowCount: 1 };
+      }
+      if (sql.includes('SELECT * FROM calendar_invitations')) {
+        return { rows: [{ ...invRow, status: 'failed' }], rowCount: 1 };
+      }
+      if (sql.includes('SELECT * FROM calendar_invitation_attendees')) {
+        return { rows: [attRow], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+
+    const store = new PgBffStore(pool);
+    const page = await store.listCalendarInvitationsByOrganizer(scope, 'growth-a@company.example', {
+      status: 'sent',
+      fromIso: '2027-01-15T00:00:00.000Z',
+      toIso: '2027-01-16T00:00:00.000Z',
+      limit: 1000,
+      offset: 0,
+    });
+
+    expect(page.total).toBe(1);
+    expect(page.items).toHaveLength(1);
+    expect(page.items[0]!.invitationId).toBe('calinv_pg_v222_1');
+    expect(page.items[0]!.principalId).toBe('prn_real_human_owner');
+    expect(page.items[0]!.attendees[0]!.partstat).toBe('ACCEPTED');
+
+    // P1-1: Verify DISTINCT ON (ical_uid) deduplication runs INSIDE subquery BEFORE outer status & time-window filters!
+    const countQuery = queries.find((q) => q.text.includes('SELECT COUNT(*)::int AS total FROM'));
+    expect(countQuery).toBeDefined();
+    expect(countQuery!.text).toContain('SELECT DISTINCT ON (ical_uid) * FROM calendar_invitations');
+    expect(countQuery!.text).toContain("AND status <> 'failed'");
+    expect(countQuery!.text).toContain('ORDER BY ical_uid, sequence DESC, updated_at DESC ) latest');
+    const distinctIdx = countQuery!.text.indexOf('DISTINCT ON (ical_uid)');
+    const outerWindowIdx = countQuery!.text.indexOf('end_iso::timestamptz > $6::timestamptz');
+    expect(distinctIdx).toBeGreaterThan(-1);
+    expect(outerWindowIdx).toBeGreaterThan(distinctIdx);
+    expect(countQuery!.text).toContain('status = $5');
+    expect(countQuery!.text).toContain('start_iso::timestamptz < $7::timestamptz');
+
+    const pageQuery = queries.find((q) =>
+      q.text.includes('SELECT * FROM ( SELECT DISTINCT ON (ical_uid)'),
+    );
+    expect(pageQuery).toBeDefined();
+    expect(pageQuery!.values[7]).toBe(1000);
+
+    const attQuery = queries.find((q) => q.text.includes('FROM calendar_invitation_attendees'));
+    expect(attQuery).toBeDefined();
+    expect(attQuery!.text).toContain('invitation_id = ANY($4::text[])');
+
+    // Explicit status='failed' bypasses DISTINCT ON (status <> 'failed') so failed delivery logs stay inspectable
+    const failedPage = await store.listCalendarInvitationsByOrganizer(
+      scope,
+      'growth-a@company.example',
+      { status: 'failed', limit: 10, offset: 0 },
+    );
+    expect(failedPage.items).toHaveLength(1);
+    expect(
+      queries.some(
+        (q) =>
+          q.text.includes('SELECT * FROM calendar_invitations WHERE') &&
+          !q.text.includes('DISTINCT ON') &&
+          q.text.includes('status = $5'),
+      ),
+    ).toBe(true);
+  });
 });

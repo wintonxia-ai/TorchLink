@@ -28,9 +28,8 @@ export type ParsedIdempotencyKeyResult =
  * - Present header -> must be a single string, zero CR/LF/control chars, trimmed length 1..128,
  *   and strictly visible ASCII (`0x21..0x7E`, zero whitespace). Otherwise fails closed with 400.
  */
-export function parseIdempotencyKeyHeader(request: FastifyRequest): ParsedIdempotencyKeyResult {
-  const raw = request.headers['idempotency-key'];
-  if (raw === undefined) {
+export function validateIdempotencyKeyValue(raw: unknown): ParsedIdempotencyKeyResult {
+  if (raw === undefined || raw === null) {
     return { ok: true, key: null };
   }
   if (typeof raw !== 'string') {
@@ -39,7 +38,7 @@ export function parseIdempotencyKeyHeader(request: FastifyRequest): ParsedIdempo
       status: 400,
       code: 'HTTP_ERROR',
       reason: 'invalid_idempotency_key',
-      message: 'Idempotency-Key 请求头格式无效（仅允许单个字符串值）',
+      message: 'Idempotency-Key 格式无效（仅允许单个字符串值）',
     };
   }
   if (FORBIDDEN_RAW_CONTROL_RE.test(raw)) {
@@ -66,6 +65,10 @@ export function parseIdempotencyKeyHeader(request: FastifyRequest): ParsedIdempo
     };
   }
   return { ok: true, key: trimmed };
+}
+
+export function parseIdempotencyKeyHeader(request: FastifyRequest): ParsedIdempotencyKeyResult {
+  return validateIdempotencyKeyValue(request.headers['idempotency-key']);
 }
 
 export function canonicalizeForHash(value: unknown): unknown {
