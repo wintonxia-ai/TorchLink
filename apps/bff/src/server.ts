@@ -162,7 +162,13 @@ export async function createBffServer(
     security,
     idempotencyInProgressTtlMs: options.idempotencyInProgressTtlMs,
   });
-  registerBotGatewayRoutes(app, { store, kernel, security });
+  registerBotGatewayRoutes(app, {
+    store,
+    kernel,
+    security,
+    maxAttachmentDownloadBytes: options.maxAttachmentDownloadBytes,
+    attachmentDownloadRateLimitPerMin: options.attachmentDownloadRateLimitPerMin,
+  });
   registerAiRoutes(app, { store, security, fetchImpl: options.aiFetchImpl });
   await registerInboundWebhookRoutes(app, { store, config: options.inboundWebhook });
 

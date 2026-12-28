@@ -25,7 +25,6 @@ import {
   type ApprovalBindingSnapshot,
   type ComposeDraft,
   type IsolatedVendorPreview,
-  type MailAttachment,
   type MailMessage,
   type MailTemplate,
   type MailThread,
@@ -49,19 +48,36 @@ import {
 import { parseTrustedInboundAuthResults } from '../kernel/private-calendar-sanitizer';
 import { parseInboundIcsReply } from '../calendar/ics-engine';
 import {
-  isValidJmapBlobId,
   KernelBlobDownloadError,
   type ParsedInboundAuthResult,
   type SelfHostedMailKernelAdapter,
 } from '../kernel/types';
 import type { BffStore, BotEntity, IsolationScope, StoredDraftRecord } from '../store/types';
+import {
+  ATTACHMENT_DOWNLOAD_CSP_HEADER,
+  buildSafeContentDisposition,
+  createAttachmentDownloadRateLimiter,
+  DEFAULT_ATTACHMENT_DOWNLOAD_RATE_LIMIT_PER_MIN,
+  DEFAULT_MAX_ATTACHMENT_DOWNLOAD_BYTES,
+  HEX_SHA256_RE,
+  isAttachmentDownloadable,
+  MAX_ATTACHMENT_RATE_WINDOW_ENTRIES,
+  resolveSafeAttachmentMimeType,
+  sanitizeAttachmentMimeType,
+} from '../utils/attachment-security';
 import { acquireIdempotencySlot, parseIdempotencyKeyHeader } from '../utils/idempotency';
 import { isThreadOwnedByBot } from './bot-gateway';
 
-export const DEFAULT_MAX_ATTACHMENT_DOWNLOAD_BYTES = 26_214_400; // 25 MiB
-export const DEFAULT_ATTACHMENT_DOWNLOAD_RATE_LIMIT_PER_MIN = 60;
-export const MAX_ATTACHMENT_RATE_WINDOW_ENTRIES = 10_000;
-export const ATTACHMENT_DOWNLOAD_CSP_HEADER = "default-src 'none'; sandbox";
+export {
+  ATTACHMENT_DOWNLOAD_CSP_HEADER,
+  buildSafeContentDisposition,
+  DEFAULT_ATTACHMENT_DOWNLOAD_RATE_LIMIT_PER_MIN,
+  DEFAULT_MAX_ATTACHMENT_DOWNLOAD_BYTES,
+  isAttachmentDownloadable,
+  MAX_ATTACHMENT_RATE_WINDOW_ENTRIES,
+  resolveSafeAttachmentMimeType,
+  sanitizeAttachmentMimeType,
+};
 
 export interface AttachmentDownloadConfig {
   maxAttachmentDownloadBytes: number;
@@ -238,95 +254,6 @@ function buildDeterministicMessageId(actionId: string, mailboxAddress: string): 
 }
 
 /* ---- V2.15: Mailbox Visibility Isolation, Message Ref ETag/Revision & Attachment Security ---- */
-
-const ACTIVE_DANGEROUS_MIME_TYPES = new Set([
-  'text/html',
-  'text/x-html',
-  'application/xhtml+xml',
-  'application/xhtml',
-  'image/svg+xml',
-  'image/svg',
-  'text/javascript',
-  'application/javascript',
-  'application/x-javascript',
-  'text/ecmascript',
-  'application/ecmascript',
-  'text/xml',
-  'application/xml',
-  'application/x-shockwave-flash',
-]);
-
-const SAFE_MIME_TYPE_RE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/;
-const HEX_SHA256_RE = /^[a-fA-F0-9]{64}$/;
-
-/**
- * Downgrades active/dangerous or malformed MIME types (HTML, SVG, JS, XML, etc.) to
- * `application/octet-stream` so downloaded attachments can never execute active content.
- */
-export function sanitizeAttachmentMimeType(raw?: string): string {
-  if (typeof raw !== 'string') return 'application/octet-stream';
-  const base = raw.split(';')[0]?.trim().toLowerCase() ?? '';
-  if (!base || /[\r\n\x00-\x1f\x7f]/.test(raw) || !SAFE_MIME_TYPE_RE.test(base)) {
-    return 'application/octet-stream';
-  }
-  if (ACTIVE_DANGEROUS_MIME_TYPES.has(base)) {
-    return 'application/octet-stream';
-  }
-  return base;
-}
-
-function isExplicitlyDangerousMimeType(raw?: string): boolean {
-  if (typeof raw !== 'string' || raw.trim().length === 0) return false;
-  if (/[\r\n\x00-\x1f\x7f]/.test(raw)) return true;
-  const base = raw.split(';')[0]?.trim().toLowerCase() ?? '';
-  return ACTIVE_DANGEROUS_MIME_TYPES.has(base);
-}
-
-/**
- * V2.15 P2-3: Dual-source MIME check across both stored attachment metadata and upstream JMAP
- * Content-Type. If EITHER source is an active/dangerous MIME type, force `application/octet-stream`.
- */
-export function resolveSafeAttachmentMimeType(metaMime?: string, upstreamMime?: string): string {
-  if (isExplicitlyDangerousMimeType(metaMime) || isExplicitlyDangerousMimeType(upstreamMime)) {
-    return 'application/octet-stream';
-  }
-  const preferred =
-    typeof metaMime === 'string' && metaMime.trim().length > 0 ? metaMime : upstreamMime;
-  return sanitizeAttachmentMimeType(preferred);
-}
-
-/**
- * Builds an RFC 6266 / RFC 5987 safe `Content-Disposition: attachment` header,
- * stripping CR/LF, control characters, quotes, semicolons, and path separators.
- */
-export function buildSafeContentDisposition(rawName?: string): string {
-  const cleanedUnicode = (rawName ?? '')
-    .replace(/[\r\n\x00-\x1f\x7f]/g, '')
-    .replace(/[\/\\"'`;]/g, '_')
-    .trim()
-    .slice(0, 180);
-  const safeName = cleanedUnicode || 'attachment';
-  const asciiFallback =
-    safeName
-      .replace(/[^\x20-\x7e]/g, '_')
-      .replace(/[^A-Za-z0-9._ -]/g, '_')
-      .trim() || 'attachment';
-  const utf8Encoded = encodeURIComponent(safeName).replace(
-    /[!'()*]/g,
-    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
-  );
-  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${utf8Encoded}`;
-}
-
-/**
- * Determines whether an attachment carries a genuine downloadable JMAP blobId
- * (rejecting sample/synthetic placeholder attachments or Resend records lacking a blob).
- */
-export function isAttachmentDownloadable(att: MailAttachment): boolean {
-  if (att.source === 'sample') return false;
-  if (!att.blobId) return false;
-  return isValidJmapBlobId(att.blobId);
-}
 
 /**
  * Strips HTML/style/script markup, normalizes whitespace, and truncates to <= maxLen characters.
@@ -1388,55 +1315,12 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
       : DEFAULT_ATTACHMENT_DOWNLOAD_RATE_LIMIT_PER_MIN;
 
   // V2.15 P2-1: Bounded per-(tenantId, principalId) 60s sliding-window rate limiter with lazy/periodic sweep & cap
-  const attachmentRateWindowMap = new Map<string, number[]>();
-  let rateLimitOpsSinceSweep = 0;
-  const sweepExpiredRateLimitBuckets = (cutoff: number) => {
-    for (const [bucketKey, timestamps] of attachmentRateWindowMap.entries()) {
-      const lastTs = timestamps[timestamps.length - 1];
-      if (lastTs === undefined || lastTs <= cutoff) {
-        attachmentRateWindowMap.delete(bucketKey);
-      }
-    }
-  };
+  const rateLimitCheck = createAttachmentDownloadRateLimiter(attachmentDownloadRateLimitPerMin);
   const checkAttachmentDownloadRateLimit = (
     tenantId: string,
     principalId: string,
-  ): { allowed: true } | { allowed: false; retryAfterSec: number } => {
-    const key = `${tenantId}::${principalId}`;
-    const now = Date.now();
-    const cutoff = now - 60_000;
-    rateLimitOpsSinceSweep += 1;
-    if (
-      rateLimitOpsSinceSweep >= 256 ||
-      attachmentRateWindowMap.size >= MAX_ATTACHMENT_RATE_WINDOW_ENTRIES
-    ) {
-      rateLimitOpsSinceSweep = 0;
-      sweepExpiredRateLimitBuckets(cutoff);
-    }
-
-    const prev = attachmentRateWindowMap.get(key);
-    const active = prev ? prev.filter((ts) => ts > cutoff) : [];
-    if (active.length === 0 && prev) {
-      attachmentRateWindowMap.delete(key);
-    }
-    if (active.length >= attachmentDownloadRateLimitPerMin) {
-      attachmentRateWindowMap.set(key, active);
-      const oldest = active[0] ?? now;
-      const retryAfterSec = Math.max(1, Math.ceil((oldest + 60_000 - now) / 1000));
-      return { allowed: false, retryAfterSec };
-    }
-    if (!attachmentRateWindowMap.has(key) && attachmentRateWindowMap.size >= MAX_ATTACHMENT_RATE_WINDOW_ENTRIES) {
-      const oldestKey = attachmentRateWindowMap.keys().next().value;
-      if (oldestKey !== undefined) {
-        attachmentRateWindowMap.delete(oldestKey);
-      }
-    }
-    active.push(now);
-    // Refresh insertion order for FIFO/LRU-like oldest-key eviction
-    attachmentRateWindowMap.delete(key);
-    attachmentRateWindowMap.set(key, active);
-    return { allowed: true };
-  };
+  ): { allowed: true } | { allowed: false; retryAfterSec: number } =>
+    rateLimitCheck(`${tenantId}::${principalId}`);
 
   // 4a. GET /api/v1/mail/threads
   app.get<{
@@ -1719,7 +1603,11 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
           maxBytes: maxAttachmentDownloadBytes,
         });
 
-        const safeMime = resolveSafeAttachmentMimeType(attachment.contentType, blob.contentType);
+        const safeMime = resolveSafeAttachmentMimeType(
+          attachment.contentType,
+          blob.contentType,
+          attachment.name,
+        );
         const contentDisposition = buildSafeContentDisposition(attachment.name);
         const applyAttachmentSecurityHeaders = (contentLength?: number) => {
           reply.header('Content-Type', safeMime);

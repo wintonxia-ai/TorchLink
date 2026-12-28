@@ -1451,14 +1451,72 @@ export class StalwartKernelAdapter implements SelfHostedMailKernelAdapter {
         const bodyText = (firstPartId && bodyValues[firstPartId]?.value) || '';
         const rawHeaders =
           (item.headers as Array<{ name: string; value: string }>) ?? [];
-        const rawAttachments =
-          (item.attachments as Array<{
-            blobId?: string;
-            partId?: string;
-            name?: string;
-            size?: number;
-            type?: string;
-          }>) ?? [];
+        const rawAttachments: Array<{
+          blobId?: string;
+          partId?: string;
+          name?: string;
+          size?: number;
+          type?: string;
+          disposition?: string;
+        }> = Array.isArray(item.attachments)
+          ? [
+              ...(item.attachments as Array<{
+                blobId?: string;
+                partId?: string;
+                name?: string;
+                size?: number;
+                type?: string;
+                disposition?: string;
+              }>),
+            ]
+          : [];
+
+        // V2.20 [P2-1]: Merge explicit `disposition: "attachment"` leaf parts from `bodyStructure`
+        // (e.g. multipart/mixed .docx/.md/.pdf parts) not already surfaced in `item.attachments`.
+        // Dedupe by `partId` when present, or `(blobId, name, size)` otherwise — NEVER by `blobId`
+        // alone so two distinct attachments with identical content (same blobId) are both preserved.
+        const buildAttachmentDedupeKey = (att: {
+          blobId?: string;
+          partId?: string;
+          name?: string;
+          size?: number;
+        }): string => {
+          const partId = att.partId?.trim();
+          if (partId) return `part:${partId}`;
+          const blob = att.blobId?.trim() ?? '';
+          const name = (att.name ?? '').trim().toLowerCase();
+          const size = typeof att.size === 'number' && Number.isFinite(att.size) ? Math.floor(att.size) : '';
+          return `meta:${blob}:${name}:${size}`;
+        };
+        const seenAttKeys = new Set(rawAttachments.map((a) => buildAttachmentDedupeKey(a)));
+        const collectBodyStructureAttachments = (node: unknown, depth: number) => {
+          if (!node || typeof node !== 'object' || depth > 12 || rawAttachments.length >= 32) return;
+          const obj = node as Record<string, unknown>;
+          const disposition =
+            typeof obj.disposition === 'string' ? obj.disposition.trim().toLowerCase() : '';
+          const blobId = typeof obj.blobId === 'string' ? obj.blobId.trim() : '';
+          if (disposition === 'attachment' && blobId) {
+            const candidate = {
+              blobId,
+              partId: typeof obj.partId === 'string' ? obj.partId : undefined,
+              name: typeof obj.name === 'string' ? obj.name : undefined,
+              size: typeof obj.size === 'number' ? obj.size : undefined,
+              type: typeof obj.type === 'string' ? obj.type : undefined,
+              disposition,
+            };
+            const key = buildAttachmentDedupeKey(candidate);
+            if (!seenAttKeys.has(key)) {
+              seenAttKeys.add(key);
+              rawAttachments.push(candidate);
+            }
+          }
+          if (Array.isArray(obj.subParts)) {
+            for (const sub of obj.subParts) {
+              collectBodyStructureAttachments(sub, depth + 1);
+            }
+          }
+        };
+        collectBodyStructureAttachments(item.bodyStructure, 0);
 
         // V2.16: Extract bounded (<= 256 KiB) text/calendar or application/ics/.ics parts
         const calendarParts = await this.extractBoundedCalendarParts({
@@ -1493,18 +1551,36 @@ export class StalwartKernelAdapter implements SelfHostedMailKernelAdapter {
           subject: String(item.subject ?? '(无主题)'),
           bodyText,
           sentAtIso: String(item.receivedAt ?? new Date().toISOString()),
-          attachments: rawAttachments.map((a, idx) => ({
-            id: a.blobId || `att_${idx}`,
-            name: a.name || `attachment-${idx}`,
-            sizeLabel: a.size ? `${Math.max(1, Math.round(a.size / 1024))} KB` : '0 KB',
-            sha256: a.blobId || '',
-            contentType: a.type || 'application/octet-stream',
-            ...(a.blobId ? { blobId: a.blobId } : {}),
-            ...(typeof a.size === 'number' && Number.isFinite(a.size) && a.size >= 0
-              ? { sizeBytes: Math.floor(a.size) }
-              : {}),
-            source: 'stalwart_jmap' as const,
-          })),
+          attachments: (() => {
+            const usedAttachmentIds = new Set<string>();
+            return rawAttachments.map((a, idx) => {
+              const rawBlobId = a.blobId?.trim() || '';
+              const rawPartId = a.partId?.trim().replace(/[^A-Za-z0-9._-]/g, '_') || '';
+              let resolvedId = rawBlobId || (rawPartId ? `att_${rawPartId}` : `att_${idx}`);
+              if (usedAttachmentIds.has(resolvedId)) {
+                resolvedId = rawPartId
+                  ? `${resolvedId}__${rawPartId}`
+                  : `${resolvedId}__${idx}`;
+              }
+              while (usedAttachmentIds.has(resolvedId)) {
+                resolvedId = `${resolvedId}_${idx}`;
+              }
+              usedAttachmentIds.add(resolvedId);
+              return {
+                id: resolvedId,
+                name: a.name || `attachment-${idx}`,
+                sizeLabel: a.size ? `${Math.max(1, Math.round(a.size / 1024))} KB` : '0 KB',
+                // V2.20 [P2-1]: NEVER store opaque JMAP blobId in sha256 (Stalwart may use 64-hex blobIds!)
+                sha256: '',
+                contentType: a.type || 'application/octet-stream',
+                ...(rawBlobId ? { blobId: rawBlobId } : {}),
+                ...(typeof a.size === 'number' && Number.isFinite(a.size) && a.size >= 0
+                  ? { sizeBytes: Math.floor(a.size) }
+                  : {}),
+                source: 'stalwart_jmap' as const,
+              };
+            });
+          })(),
           ...(calendarParts.length > 0 ? { calendarParts } : {}),
           rawHeaders,
         });

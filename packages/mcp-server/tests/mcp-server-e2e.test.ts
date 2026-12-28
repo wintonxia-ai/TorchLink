@@ -1,6 +1,7 @@
 // @vitest-environment node
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -347,13 +348,14 @@ describe('TorchLink V2.9: @torchlink/mcp-server Real Stdio Subprocess End-to-End
       // Only ping added 1 response line after initialize
       expect(mcp.rawStdoutLines.length).toBe(countBeforeNotify + 1);
 
-      // 3. tools/list -> 6 standard tools
+      // 3. tools/list -> 7 standard tools (including V2.20 torchlink_download_attachment)
       const toolsRes = await mcp.request('tools/list');
       const tools = (toolsRes.result?.tools as Array<{ name: string }>) ?? [];
       expect(tools.map((t) => t.name)).toEqual([
         'torchlink_whoami',
         'torchlink_list_threads',
         'torchlink_read_thread',
+        'torchlink_download_attachment',
         'torchlink_create_draft',
         'torchlink_send_email',
         'torchlink_list_templates',
@@ -598,5 +600,656 @@ describe('TorchLink V2.9: @torchlink/mcp-server Real Stdio Subprocess End-to-End
     expect(positionalResult.code).not.toBe(0);
     expect(positionalResult.stderr).toContain('安全拒绝');
     expect(positionalResult.stderr).not.toContain(positionalSecret);
+  });
+});
+
+describe('TorchLink V2.20: @torchlink/mcp-server torchlink_download_attachment E2E & Security Defenses', () => {
+  const scope = {
+    tenantId: 'tnt_mcp_v220_dl',
+    legalEntityId: 'le_mcp_v220_dl',
+    projectId: 'proj_mcp_v220_dl',
+  };
+
+  let bffUrl = '';
+  let store: InMemoryTransactionalStore;
+  let kernel: InMemoryStalwartAdapter;
+  let closeBff: () => Promise<void>;
+  let tempDir = '';
+  let configPath = '';
+  let botCredential = '';
+  let botId = '';
+  const createdDefaultFiles: string[] = [];
+
+  beforeAll(async () => {
+    expect(fs.existsSync(CLI_DIST_PATH)).toBe(true);
+
+    store = new InMemoryTransactionalStore();
+    kernel = new InMemoryStalwartAdapter();
+    const { app } = await createBffServer({
+      store,
+      kernel,
+      security: {
+        hostAssertionSecret: TEST_HS256_SECRET,
+      },
+    });
+    bffUrl = await app.listen({ port: 0, host: '127.0.0.1' });
+    closeBff = async () => {
+      await app.close();
+    };
+
+    const createBotRes = await fetch(`${bffUrl}/api/v1/bots`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-torchlink-host-assertion': makeHostToken(scope),
+      },
+      body: JSON.stringify({
+        name: 'V2.20 收件箱附件下载官',
+        role: '法务与运营审稿',
+        mailbox: 'reviewer-bot@company.example',
+      }),
+    });
+    expect(createBotRes.status).toBe(200);
+    botId = ((await createBotRes.json()) as { id: string }).id;
+
+    const approveRes = await fetch(`${bffUrl}/api/v1/bots/${botId}/approve`, {
+      method: 'POST',
+      headers: { 'x-torchlink-host-assertion': makeHostToken(scope) },
+    });
+    expect(approveRes.status).toBe(200);
+
+    const issueRes = await fetch(`${bffUrl}/api/v1/bots/${botId}/gateway-token/issue`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-torchlink-host-assertion': makeHostToken(scope),
+      },
+      body: JSON.stringify({ label: 'v220-mcp-download-e2e' }),
+    });
+    expect(issueRes.status).toBe(200);
+    botCredential = ((await issueRes.json()) as { gatewayToken: string }).gatewayToken;
+
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'torchlink-mcp-v220-dl-'));
+    configPath = path.join(tempDir, 'bot-dl-config.json');
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({ bffUrl, botCredential, timeoutMs: 10_000 }, null, 2),
+      'utf8',
+    );
+  });
+
+  afterAll(async () => {
+    if (closeBff) await closeBff();
+    for (const f of createdDefaultFiles) {
+      if (fs.existsSync(f)) {
+        fs.rmSync(f, { force: true });
+      }
+    }
+    if (tempDir && fs.existsSync(tempDir)) {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('downloads real binary .docx and .md attachments to default isolated dir and explicit savePath, sanitizes malicious filenames, and blocks unsafe/existing/symlink savePaths', async () => {
+    const docxBytes = Buffer.concat([
+      Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x06, 0x00, 0x00, 0xff, 0xfe, 0x7f]),
+      Buffer.from('word/document.xml<w:document>V2.20 真实 Word 送审稿</w:document>', 'utf8'),
+      crypto.randomBytes(1536),
+    ]);
+    const mdBytes = Buffer.from('# V2.20 审稿要点\n\n1. 零数据库迁移\n2. 零第三方运行时依赖\n', 'utf8');
+    const evilBytes = Buffer.from('untrusted attachment payload', 'utf8');
+
+    const expectedDocxSha = crypto.createHash('sha256').update(docxBytes).digest('hex');
+    const expectedMdSha = crypto.createHash('sha256').update(mdBytes).digest('hex');
+    const expectedEvilSha = crypto.createHash('sha256').update(evilBytes).digest('hex');
+
+    kernel.registerBlob('blob_mcp_docx', docxBytes, {
+      contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      mailboxAddress: 'reviewer-bot@company.example',
+    });
+    kernel.registerBlob('blob_mcp_md', mdBytes, {
+      contentType: 'text/markdown',
+      mailboxAddress: 'reviewer-bot@company.example',
+    });
+    kernel.registerBlob('blob_mcp_evil1', evilBytes, {
+      contentType: 'text/plain',
+      mailboxAddress: 'reviewer-bot@company.example',
+    });
+    kernel.registerBlob('blob_mcp_evil2', evilBytes, {
+      contentType: 'text/plain',
+      mailboxAddress: 'reviewer-bot@company.example',
+    });
+    kernel.registerBlob('blob_mcp_evil3', evilBytes, {
+      contentType: 'text/plain',
+      mailboxAddress: 'reviewer-bot@company.example',
+    });
+    kernel.registerBlob('blob_mcp_bidi', evilBytes, {
+      contentType: 'text/plain',
+      mailboxAddress: 'reviewer-bot@company.example',
+    });
+    kernel.registerBlob('blob_mcp_long_cn', evilBytes, {
+      contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      mailboxAddress: 'reviewer-bot@company.example',
+    });
+    kernel.registerBlob('blob_mcp_con_space', evilBytes, {
+      contentType: 'text/plain',
+      mailboxAddress: 'reviewer-bot@company.example',
+    });
+
+    kernel.receiveInboundExternalEmail({
+      id: 'msg_mcp_dl_01',
+      rfc822MessageId: '<mcp-dl-01@partner.example>',
+      fromName: '法务同事',
+      fromEmail: 'legal@partner.example',
+      toEmail: 'reviewer-bot@company.example',
+      subject: '请审阅 V2.20 送审稿附件',
+      bodyText: '附件包含正式 Word 与 Markdown 文档。',
+      sentAtIso: '2026-12-28T06:00:00.000Z',
+      attachments: [
+        {
+          id: 'att_mcp_docx',
+          name: '正式送审稿_v220.docx',
+          sizeLabel: '2 KB',
+          sizeBytes: docxBytes.byteLength,
+          sha256: expectedDocxSha,
+          contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          blobId: 'blob_mcp_docx',
+          source: 'stalwart_jmap',
+        },
+        {
+          id: 'att_mcp_md',
+          name: '审稿说明.md',
+          sizeLabel: '1 KB',
+          sizeBytes: mdBytes.byteLength,
+          sha256: expectedMdSha,
+          contentType: 'text/markdown',
+          blobId: 'blob_mcp_md',
+          source: 'stalwart_jmap',
+        },
+        {
+          id: 'att_evil_traversal',
+          name: '../../evil.sh',
+          sizeLabel: '1 KB',
+          sizeBytes: evilBytes.byteLength,
+          sha256: expectedEvilSha,
+          contentType: 'text/plain',
+          blobId: 'blob_mcp_evil1',
+          source: 'stalwart_jmap',
+        },
+        {
+          id: 'att_evil_con',
+          name: 'CON',
+          sizeLabel: '1 KB',
+          sizeBytes: evilBytes.byteLength,
+          sha256: expectedEvilSha,
+          contentType: 'text/plain',
+          blobId: 'blob_mcp_evil2',
+          source: 'stalwart_jmap',
+        },
+        {
+          id: 'att_evil_ads',
+          name: 'foo:ads.txt',
+          sizeLabel: '1 KB',
+          sizeBytes: evilBytes.byteLength,
+          sha256: expectedEvilSha,
+          contentType: 'text/plain',
+          blobId: 'blob_mcp_evil3',
+          source: 'stalwart_jmap',
+        },
+        {
+          id: 'att_evil_bidi',
+          name: '安全报告\u202efdp.txt',
+          sizeLabel: '1 KB',
+          sizeBytes: evilBytes.byteLength,
+          sha256: expectedEvilSha,
+          contentType: 'text/plain',
+          blobId: 'blob_mcp_bidi',
+          source: 'stalwart_jmap',
+        },
+        {
+          id: 'att_long_cn',
+          name: `${'超长中文送审合同附件名称测试'.repeat(10)}.docx`,
+          sizeLabel: '1 KB',
+          sizeBytes: evilBytes.byteLength,
+          sha256: expectedEvilSha,
+          contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          blobId: 'blob_mcp_long_cn',
+          source: 'stalwart_jmap',
+        },
+        {
+          id: 'att_con_space',
+          name: 'CON .txt',
+          sizeLabel: '1 KB',
+          sizeBytes: evilBytes.byteLength,
+          sha256: expectedEvilSha,
+          contentType: 'text/plain',
+          blobId: 'blob_mcp_con_space',
+          source: 'stalwart_jmap',
+        },
+      ],
+      rawHeaders: [],
+    });
+
+    const mcp = new StdioMcpTestClient(configPath);
+    try {
+      const initRes = await mcp.request('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+        clientInfo: { name: 'v220-dl-e2e', version: '1.0.0' },
+      });
+      expect(initRes.error).toBeUndefined();
+
+      // 1. Discover thread & attachment metadata via torchlink_list_threads & torchlink_read_thread
+      const listRes = await mcp.request('tools/call', {
+        name: 'torchlink_list_threads',
+        arguments: { folder: 'inbox' },
+      });
+      expect(listRes.result?.isError).toBeUndefined();
+      const listJson = JSON.parse(
+        (listRes.result?.content as Array<{ text: string }>)[0]!.text,
+      ) as {
+        threads: Array<{
+          threadId: string;
+          hasAttachments: boolean;
+          attachments: Array<{ messageId: string; attachmentId: string; filename: string }>;
+        }>;
+      };
+      expect(listJson.threads).toHaveLength(1);
+      const threadId = listJson.threads[0]!.threadId;
+      expect(listJson.threads[0]!.hasAttachments).toBe(true);
+      expect(listJson.threads[0]!.attachments[0]).toMatchObject({
+        messageId: 'msg_mcp_dl_01',
+        attachmentId: 'att_mcp_docx',
+        filename: '正式送审稿_v220.docx',
+      });
+
+      const readRes = await mcp.request('tools/call', {
+        name: 'torchlink_read_thread',
+        arguments: { threadId },
+      });
+      expect(readRes.result?.isError).toBeUndefined();
+      const readText = (readRes.result?.content as Array<{ text: string }>)[0]!.text;
+      expect(readText.startsWith('[UNTRUSTED EXTERNAL EMAIL CONTENT]')).toBe(true);
+      expect(readText).toContain('[ATTACHMENTS AVAILABLE FOR DOWNLOAD]');
+      expect(readText).toContain('torchlink_download_attachment');
+      expect(readText).toContain('att_mcp_docx');
+
+      // 2. Download .docx to default isolated directory (omit savePath)
+      const dlDocxRes = await mcp.request('tools/call', {
+        name: 'torchlink_download_attachment',
+        arguments: {
+          messageId: 'msg_mcp_dl_01',
+          attachmentId: 'att_mcp_docx',
+          threadId,
+        },
+      });
+      expect(dlDocxRes.error).toBeUndefined();
+      expect(dlDocxRes.result?.isError).toBeUndefined();
+      const dlDocxJson = JSON.parse(
+        (dlDocxRes.result?.content as Array<{ text: string }>)[0]!.text,
+      ) as {
+        savedPath: string;
+        filename: string;
+        contentType: string;
+        sizeBytes: number;
+        sha256: string;
+        messageId: string;
+        attachmentId: string;
+      };
+      createdDefaultFiles.push(dlDocxJson.savedPath);
+      expect(dlDocxJson.filename).toBe('正式送审稿_v220.docx');
+      expect(dlDocxJson.sizeBytes).toBe(docxBytes.byteLength);
+      expect(dlDocxJson.sha256).toBe(expectedDocxSha);
+      expect(dlDocxJson.messageId).toBe('msg_mcp_dl_01');
+      expect(dlDocxJson.attachmentId).toBe('att_mcp_docx');
+      expect(dlDocxJson.savedPath).toContain('torchlink-mcp-downloads');
+      expect(dlDocxJson.savedPath).not.toContain(botCredential);
+      expect(fs.readFileSync(dlDocxJson.savedPath).equals(docxBytes)).toBe(true);
+
+      // 3. Download .md to explicit safe file savePath
+      const safeOutDir = path.join(tempDir, 'safe-downloads');
+      fs.mkdirSync(safeOutDir, { recursive: true });
+      const explicitMdPath = path.join(safeOutDir, 'custom-summary.md');
+      const dlMdRes = await mcp.request('tools/call', {
+        name: 'torchlink_download_attachment',
+        arguments: {
+          messageId: 'msg_mcp_dl_01',
+          attachmentId: 'att_mcp_md',
+          savePath: explicitMdPath,
+        },
+      });
+      expect(dlMdRes.result?.isError).toBeUndefined();
+      const dlMdJson = JSON.parse(
+        (dlMdRes.result?.content as Array<{ text: string }>)[0]!.text,
+      ) as { savedPath: string; sizeBytes: number; sha256: string };
+      expect(fs.readFileSync(dlMdJson.savedPath).equals(mdBytes)).toBe(true);
+      expect(dlMdJson.sizeBytes).toBe(mdBytes.byteLength);
+      expect(dlMdJson.sha256).toBe(expectedMdSha);
+
+      // 4. Malicious server filenames (`../../evil.sh`, `CON`, `foo:ads.txt`) sanitized safely inside savePath dir
+      const sanitizedDir = path.join(tempDir, 'sanitized-dir');
+      fs.mkdirSync(sanitizedDir, { recursive: true });
+      const realSanitizedDir = fs.realpathSync(sanitizedDir);
+
+      for (const attId of [
+        'att_evil_traversal',
+        'att_evil_con',
+        'att_evil_ads',
+        'att_evil_bidi',
+        'att_long_cn',
+        'att_con_space',
+      ]) {
+        const res = await mcp.request('tools/call', {
+          name: 'torchlink_download_attachment',
+          arguments: {
+            messageId: 'msg_mcp_dl_01',
+            attachmentId: attId,
+            savePath: sanitizedDir,
+          },
+        });
+        expect(res.result?.isError, `Expected ${attId} sanitized download to succeed`).toBeUndefined();
+        const json = JSON.parse(
+          (res.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as { savedPath: string; filename: string };
+        expect(path.dirname(json.savedPath)).toBe(realSanitizedDir);
+        expect(json.filename).not.toContain('..');
+        expect(json.filename).not.toContain(':');
+        expect(json.filename.toUpperCase()).not.toBe('CON');
+        expect(/[\u0080-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(json.filename)).toBe(
+          false,
+        );
+        expect(Buffer.byteLength(json.filename, 'utf8')).toBeLessThanOrEqual(180);
+        if (attId === 'att_long_cn') {
+          expect(json.filename.endsWith('.docx')).toBe(true);
+          expect(json.filename).not.toContain('\uFFFD');
+        }
+        if (attId === 'att_con_space') {
+          expect(json.filename.startsWith('att_')).toBe(true);
+        }
+        expect(fs.readFileSync(json.savedPath).equals(evilBytes)).toBe(true);
+      }
+
+      // 5. Malicious savePaths -> ALL fail-closed with ZERO write / ZERO overwrite
+      const existingFile = path.join(safeOutDir, 'do-not-overwrite.txt');
+      fs.writeFileSync(existingFile, 'ORIGINAL_PROTECTED_CONTENT', 'utf8');
+
+      const blockedPaths: Array<{ label: string; target: string; expectedBlockedBy: string }> = [
+        { label: 'UNC path', target: '\\\\evil-server\\share\\drop.txt', expectedBlockedBy: 'invalid_attachment_path' },
+        { label: 'extended namespace', target: '\\\\?\\C:\\temp\\evil.txt', expectedBlockedBy: 'invalid_attachment_path' },
+        { label: 'NTFS ADS', target: `${safeOutDir}${path.sep}normal.txt:ads_stream`, expectedBlockedBy: 'invalid_attachment_path' },
+        { label: 'drive-relative path', target: 'C:relative-drop.txt', expectedBlockedBy: 'invalid_attachment_path' },
+        { label: 'tilde shorthand', target: '~/dropped-via-tilde.txt', expectedBlockedBy: 'invalid_attachment_path' },
+        { label: 'CON space dot', target: path.join(safeOutDir, 'CON .txt'), expectedBlockedBy: 'invalid_attachment_path' },
+        { label: 'NUL space dot', target: path.join(safeOutDir, 'NUL .log'), expectedBlockedBy: 'invalid_attachment_path' },
+        { label: 'trailing dot PowerShell profile', target: path.join(safeOutDir, 'Microsoft.PowerShell_profile.ps1.'), expectedBlockedBy: 'invalid_attachment_path' },
+        { label: 'trailing space .env', target: `${path.join(safeOutDir, '.env')} `, expectedBlockedBy: 'invalid_attachment_path' },
+        { label: 'trailing dot .bashrc', target: path.join(safeOutDir, '.bashrc.'), expectedBlockedBy: 'invalid_attachment_path' },
+        { label: 'trailing dot .pem', target: path.join(safeOutDir, 'evil.pem.'), expectedBlockedBy: 'invalid_attachment_path' },
+        { label: '.env file', target: path.join(safeOutDir, '.env'), expectedBlockedBy: 'sensitive_path_blocked' },
+        { label: '.ssh authorized_keys', target: path.join(tempDir, '.ssh', 'authorized_keys'), expectedBlockedBy: 'sensitive_path_blocked' },
+        { label: '.bashrc', target: path.join(safeOutDir, '.bashrc'), expectedBlockedBy: 'sensitive_path_blocked' },
+        { label: 'Windows Startup dir', target: path.join(tempDir, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', 'evil.bat'), expectedBlockedBy: 'sensitive_path_blocked' },
+        { label: '.git/hooks', target: path.join(tempDir, '.git', 'hooks', 'pre-commit'), expectedBlockedBy: 'sensitive_path_blocked' },
+        { label: 'current --config path', target: configPath, expectedBlockedBy: 'sensitive_path_blocked' },
+        { label: 'existing file overwrite', target: existingFile, expectedBlockedBy: 'file_already_exists' },
+      ];
+
+      for (const tc of blockedPaths) {
+        const res = await mcp.request('tools/call', {
+          name: 'torchlink_download_attachment',
+          arguments: {
+            messageId: 'msg_mcp_dl_01',
+            attachmentId: 'att_mcp_md',
+            savePath: tc.target,
+          },
+        });
+        expect(res.result?.isError, `Expected ${tc.label} to be blocked`).toBe(true);
+        const body = JSON.parse(
+          (res.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as { blockedBy: string };
+        expect(body.blockedBy, `Wrong blockedBy for ${tc.label}`).toBe(tc.expectedBlockedBy);
+      }
+      // Verify existing file and --config were NOT overwritten
+      expect(fs.readFileSync(existingFile, 'utf8')).toBe('ORIGINAL_PROTECTED_CONTENT');
+      expect(fs.readFileSync(configPath, 'utf8')).toContain(bffUrl);
+
+      // 6. Symlink / junction escape into sensitive dir (.ssh) -> blocked fail-closed!
+      const fakeSshDir = path.join(tempDir, '.ssh');
+      fs.mkdirSync(fakeSshDir, { recursive: true });
+      const dirLinkPath = path.join(tempDir, 'innocent-link-dir');
+      let createdDirLink = false;
+      try {
+        fs.symlinkSync(fakeSshDir, dirLinkPath, process.platform === 'win32' ? 'junction' : 'dir');
+        createdDirLink = true;
+      } catch {
+        createdDirLink = false;
+      }
+      if (createdDirLink) {
+        const linkEscapeTarget = path.join(dirLinkPath, 'dropped.txt');
+        const linkEscapeRes = await mcp.request('tools/call', {
+          name: 'torchlink_download_attachment',
+          arguments: {
+            messageId: 'msg_mcp_dl_01',
+            attachmentId: 'att_mcp_md',
+            savePath: linkEscapeTarget,
+          },
+        });
+        expect(linkEscapeRes.result?.isError).toBe(true);
+        const body = JSON.parse(
+          (linkEscapeRes.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as { blockedBy: string };
+        expect(body.blockedBy).toBe('sensitive_path_blocked');
+        expect(fs.existsSync(path.join(fakeSshDir, 'dropped.txt'))).toBe(false);
+      }
+
+      expect(mcp.invalidStdoutLines).toEqual([]);
+      const allOut = [...mcp.rawStdoutLines, ...mcp.rawStderrChunks].join('\n');
+      expect(allOut).not.toContain(botCredential);
+    } finally {
+      await mcp.close();
+    }
+  });
+
+  it('auto-deletes partial/corrupted files and fails closed on missing/blank/malformed/tampered SHA-256, truncated contentLength, streaming byte overflow, and dir conflict stream abort', async () => {
+    const mockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'torchlink-mcp-v220-tamper-'));
+    const validBody = Buffer.from('VALID_PAYLOAD_FOR_CONFLICT_TEST', 'utf8');
+    const validSha = crypto.createHash('sha256').update(validBody).digest('hex');
+    let conflictStreamClosed = false;
+
+    const server = http.createServer((req, res) => {
+      if (req.url?.includes('/attachments/att_tampered_sha/content')) {
+        const body = Buffer.from('REAL_BODY_BYTES_TAMPERED_HEADER', 'utf8');
+        res.writeHead(200, {
+          'Content-Type': 'text/plain',
+          'Content-Disposition': 'attachment; filename="tampered.txt"',
+          'Content-Length': String(body.byteLength),
+          'X-TorchLink-Attachment-Sha256': '0'.repeat(64),
+        });
+        res.end(body);
+        return;
+      }
+      if (req.url?.includes('/attachments/att_missing_sha/content')) {
+        res.writeHead(200, {
+          'Content-Type': 'text/plain',
+          'Content-Disposition': 'attachment; filename="missing-sha.txt"',
+          'Content-Length': String(validBody.byteLength),
+        });
+        res.end(validBody);
+        return;
+      }
+      if (req.url?.includes('/attachments/att_blank_sha/content')) {
+        res.writeHead(200, {
+          'Content-Type': 'text/plain',
+          'Content-Disposition': 'attachment; filename="blank-sha.txt"',
+          'Content-Length': String(validBody.byteLength),
+          'X-TorchLink-Attachment-Sha256': '   ',
+        });
+        res.end(validBody);
+        return;
+      }
+      if (req.url?.includes('/attachments/att_bad_format_sha/content')) {
+        res.writeHead(200, {
+          'Content-Type': 'text/plain',
+          'Content-Disposition': 'attachment; filename="bad-sha.txt"',
+          'Content-Length': String(validBody.byteLength),
+          'X-TorchLink-Attachment-Sha256': 'not-a-valid-64-hex-sha',
+        });
+        res.end(validBody);
+        return;
+      }
+      if (req.url?.includes('/attachments/att_truncated_len/content')) {
+        const partial = Buffer.from('SHORT_PARTIAL_BODY', 'utf8');
+        const partialSha = crypto.createHash('sha256').update(partial).digest('hex');
+        // Declare Content-Length larger than bytes actually sent, then abruptly destroy connection
+        res.writeHead(200, {
+          'Content-Type': 'text/plain',
+          'Content-Disposition': 'attachment; filename="truncated.txt"',
+          'Content-Length': '512',
+          'X-TorchLink-Attachment-Sha256': partialSha,
+        });
+        res.write(partial);
+        setTimeout(() => {
+          res.socket?.destroy();
+        }, 20);
+        return;
+      }
+      if (req.url?.includes('/attachments/att_dir_conflict/content')) {
+        res.on('close', () => {
+          conflictStreamClosed = true;
+        });
+        res.writeHead(200, {
+          'Content-Type': 'text/plain',
+          'Content-Disposition': 'attachment; filename="conflict.txt"',
+          'X-TorchLink-Attachment-Sha256': validSha,
+        });
+        res.write(validBody);
+        // Keep stream open briefly so client-side abort on dir conflict is observable
+        setTimeout(() => {
+          if (!res.writableEnded) res.end();
+        }, 500);
+        return;
+      }
+      if (req.url?.includes('/attachments/att_stream_overflow/content')) {
+        // Chunked response (no Content-Length) streaming 1792 bytes when client maxDownloadBytes is 1024
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Disposition': 'attachment; filename="overflow.bin"',
+          'X-TorchLink-Attachment-Sha256': '1'.repeat(64),
+        });
+        res.write(Buffer.alloc(768, 0x41));
+        res.end(Buffer.alloc(1024, 0x42));
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const mockConfigPath = path.join(mockDir, 'mock-cfg.json');
+    fs.writeFileSync(
+      mockConfigPath,
+      JSON.stringify({
+        bffUrl: `http://127.0.0.1:${port}`,
+        botCredential: 'tlbot_mock_tamper_test_cred_1234',
+        timeoutMs: 10_000,
+        maxDownloadBytes: 1024,
+      }),
+      'utf8',
+    );
+
+    const mcp = new StdioMcpTestClient(mockConfigPath);
+    try {
+      await mcp.request('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+        clientInfo: { name: 'v220-tamper', version: '1.0.0' },
+      });
+
+      // 1. Tampered, missing, blank, and malformed X-TorchLink-Attachment-Sha256 -> ALL fail-closed + zero file
+      for (const attId of [
+        'att_tampered_sha',
+        'att_missing_sha',
+        'att_blank_sha',
+        'att_bad_format_sha',
+      ]) {
+        const target = path.join(mockDir, `should-not-exist-${attId}.txt`);
+        const res = await mcp.request('tools/call', {
+          name: 'torchlink_download_attachment',
+          arguments: {
+            messageId: 'msg_t',
+            attachmentId: attId,
+            savePath: target,
+          },
+        });
+        expect(res.result?.isError, `Expected ${attId} to fail closed`).toBe(true);
+        const body = JSON.parse(
+          (res.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as { blockedBy: string };
+        expect(body.blockedBy).toBe('sha256_mismatch');
+        expect(fs.existsSync(target)).toBe(false);
+      }
+
+      // 2. Truncated stream (Content-Length mismatch / premature close) -> error + auto-deleted file
+      const truncTarget = path.join(mockDir, 'should-not-exist-truncated.txt');
+      const truncRes = await mcp.request('tools/call', {
+        name: 'torchlink_download_attachment',
+        arguments: {
+          messageId: 'msg_trunc',
+          attachmentId: 'att_truncated_len',
+          savePath: truncTarget,
+        },
+      });
+      expect(truncRes.result?.isError).toBe(true);
+      const truncBody = JSON.parse(
+        (truncRes.result?.content as Array<{ text: string }>)[0]!.text,
+      ) as { blockedBy: string };
+      expect(['download_size_mismatch', 'download_stream_error']).toContain(truncBody.blockedBy);
+      expect(fs.existsSync(truncTarget)).toBe(false);
+
+      // 3. Directory same-name conflict -> file_already_exists, original untouched, HTTP stream aborted!
+      const conflictDir = path.join(mockDir, 'conflict-dir');
+      fs.mkdirSync(conflictDir, { recursive: true });
+      const existingConflictFile = path.join(conflictDir, 'conflict.txt');
+      fs.writeFileSync(existingConflictFile, 'KEEP_EXISTING_CONFLICT_FILE', 'utf8');
+      const conflictRes = await mcp.request('tools/call', {
+        name: 'torchlink_download_attachment',
+        arguments: {
+          messageId: 'msg_c',
+          attachmentId: 'att_dir_conflict',
+          savePath: conflictDir,
+        },
+      });
+      expect(conflictRes.result?.isError).toBe(true);
+      const conflictBody = JSON.parse(
+        (conflictRes.result?.content as Array<{ text: string }>)[0]!.text,
+      ) as { blockedBy: string };
+      expect(conflictBody.blockedBy).toBe('file_already_exists');
+      expect(fs.readFileSync(existingConflictFile, 'utf8')).toBe('KEEP_EXISTING_CONFLICT_FILE');
+      await new Promise((r) => setTimeout(r, 80));
+      expect(conflictStreamClosed).toBe(true);
+
+      // 4. Streaming byte overflow -> attachment_too_large + auto-deleted partial file
+      const overflowTarget = path.join(mockDir, 'should-be-deleted-overflow.bin');
+      const overflowRes = await mcp.request('tools/call', {
+        name: 'torchlink_download_attachment',
+        arguments: {
+          messageId: 'msg_o',
+          attachmentId: 'att_stream_overflow',
+          savePath: overflowTarget,
+        },
+      });
+      expect(overflowRes.result?.isError).toBe(true);
+      const overflowBody = JSON.parse(
+        (overflowRes.result?.content as Array<{ text: string }>)[0]!.text,
+      ) as { blockedBy: string };
+      expect(overflowBody.blockedBy).toBe('attachment_too_large');
+      expect(fs.existsSync(overflowTarget)).toBe(false);
+    } finally {
+      await mcp.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(mockDir, { recursive: true, force: true });
+    }
   });
 });

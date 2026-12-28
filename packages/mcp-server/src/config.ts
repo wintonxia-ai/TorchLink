@@ -13,6 +13,8 @@ export interface TorchLinkMcpConfig {
   legalEntityId?: string;
   projectId?: string;
   timeoutMs: number;
+  /** V2.20: Maximum attachment download size in bytes (default 25 MiB = 26_214_400; config may only tighten) */
+  maxDownloadBytes?: number;
   /** Canonical path of the active MCP config file (used to block self-exfiltration via attachments) */
   configFilePath?: string;
 }
@@ -20,6 +22,7 @@ export interface TorchLinkMcpConfig {
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MIN_TIMEOUT_MS = 1_000;
 const MAX_TIMEOUT_MS = 120_000;
+export const DEFAULT_MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024; // 25 MiB (26_214_400)
 
 const FORBIDDEN_SECRET_CLI_FLAGS = [
   '--token',
@@ -59,6 +62,7 @@ interface RawConfigFile {
   legalEntityId?: unknown;
   projectId?: unknown;
   timeoutMs?: unknown;
+  maxDownloadBytes?: unknown;
 }
 
 function parseOptionalNonEmptyString(val: unknown): string | undefined {
@@ -229,6 +233,12 @@ export function loadConfig(
     DEFAULT_TIMEOUT_MS;
   const timeoutMs = Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, rawTimeout));
 
+  const rawMaxDownloadBytes =
+    parseOptionalPositiveInt(fileCfg.maxDownloadBytes) ??
+    parseOptionalPositiveInt(env.TORCHLINK_MCP_MAX_DOWNLOAD_BYTES) ??
+    DEFAULT_MAX_DOWNLOAD_BYTES;
+  const maxDownloadBytes = Math.min(DEFAULT_MAX_DOWNLOAD_BYTES, Math.max(1, rawMaxDownloadBytes));
+
   return {
     bffUrl: normalizedBffUrl,
     botCredential,
@@ -239,6 +249,7 @@ export function loadConfig(
     legalEntityId,
     projectId,
     timeoutMs,
+    maxDownloadBytes,
     ...(configFilePath ? { configFilePath } : {}),
   };
 }
