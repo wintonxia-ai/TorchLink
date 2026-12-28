@@ -316,7 +316,9 @@ export class TorchLinkGatewayClient {
                 ? '状态冲突（409）：'
                 : res.status === 413
                   ? '附件或请求体积超限（413）：'
-                  : `网关请求失败（HTTP ${res.status}）：`;
+                  : res.status === 422
+                    ? '业务规则拦截（422）：'
+                    : `网关请求失败（HTTP ${res.status}）：`;
       throw new GatewayHttpError(
         `${prefix}${safeMsg}`,
         res.status,

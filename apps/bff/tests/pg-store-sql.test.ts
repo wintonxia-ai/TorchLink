@@ -1634,4 +1634,125 @@ describe('PgBffStore Complete Parameterized SQL Coverage (Zero Unimplemented Met
       expect(store.verifyPrincipalPassword(loaded!, 'TorchLink#2026')).toBe(false);
     }
   });
+
+  it('V2.21 zero-migration PG16 compatibility: persists & restores draft bodyHtml and risk metadata inside existing compose_drafts.per_vendor_overrides_json without leaking internal meta key', async () => {
+    let savedJsonbParam: string | null = null;
+    const { pool, queries } = createMockPgPool((sql, values) => {
+      if (sql.includes('SELECT principal_id') && sql.includes('FROM principals')) {
+        return { rows: [{ principal_id: 'prn_real_human_owner' }], rowCount: 1 };
+      }
+      if (sql.includes('INSERT INTO compose_drafts')) {
+        savedJsonbParam = typeof values?.[17] === 'string' ? values[17] : null;
+        return { rows: [{ draft_id: 'd_v221_html' }], rowCount: 1 };
+      }
+      if (sql.includes('SELECT * FROM compose_drafts')) {
+        return {
+          rows: [
+            {
+              draft_id: 'd_v221_html',
+              tenant_id: 't1',
+              legal_entity_id: 'le1',
+              project_id: 'p1',
+              principal_id: 'prn_real_human_owner',
+              mode: 'new',
+              thread_id: null,
+              sender_mode: 'bot',
+              bot_id: 'bot_1',
+              to_addr: 'vendor@example.com',
+              cc_addr: 'cc@example.com',
+              subject: '富文本草稿',
+              body: '纯文本正文',
+              quoted_text: null,
+              attachments_json: [],
+              bot_originated: true,
+              approved_by_human: false,
+              per_vendor_overrides_json: savedJsonbParam ? JSON.parse(savedJsonbParam) : null,
+              updated_at: '2026-12-28T02:00:00.000Z',
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+
+    const store = new PgBffStore(pool);
+    const scope = { tenantId: 't1', legalEntityId: 'le1', projectId: 'p1' };
+    // [P0-1] Resolves real active principal_id in principals table (never synthetic bot:*)
+    const ownerPrincipalId = await store.findActiveDraftOwnerPrincipalId('t1', 'le1');
+    expect(ownerPrincipalId).toBe('prn_real_human_owner');
+
+    const savedDraft = await store.saveDraft(
+      scope,
+      {
+        id: 'd_v221_html',
+        mode: 'new',
+        senderMode: 'bot',
+        botId: 'bot_1',
+        ownerBotId: 'bot_1',
+        to: 'vendor@example.com',
+        cc: 'cc@example.com',
+        subject: '富文本草稿',
+        body: '纯文本正文',
+        bodyHtml: '<p>富文本<strong>正文</strong></p>',
+        highRiskStatus: 'blocked_for_review',
+        pauseReason: '命中高危承诺护栏',
+        triggeredPhrase: '确认下单',
+        attachments: [],
+        botOriginated: true,
+        approvedByHuman: false,
+        perVendorOverrides: JSON.parse(
+          JSON.stringify({
+            'vendor@example.com': {
+              subject: '定制主题',
+              body: '定制正文',
+              attachments: [],
+              customized: true,
+              subjectCustomized: true,
+              bodyCustomized: true,
+              attachmentsCustomized: false,
+              systemChecked: true,
+              humanConfirmed: false,
+              needsRecheck: false,
+            },
+            __torchlink_draft_meta__: { polluted: true },
+          }),
+        ),
+        updatedAt: '2026-12-28T02:00:00.000Z',
+      },
+      ownerPrincipalId!,
+    );
+
+    // Strictly reuses existing 001_init.sql columns (zero body_html column added) & writes real principal_id FK
+    const insertSql = queries.find((q) => q.text.includes('INSERT INTO compose_drafts'))!;
+    expect(insertSql.text).not.toContain('body_html');
+    expect(insertSql.text).toContain('per_vendor_overrides_json');
+    expect(insertSql.values?.[4]).toBe('prn_real_human_owner');
+    expect(String(insertSql.values?.[4])).not.toMatch(/^bot:/);
+    expect(savedJsonbParam).toBeTruthy();
+    // [P1-2] saveDraft return value strips __torchlink_draft_meta__
+    expect(
+      Object.prototype.hasOwnProperty.call(
+        savedDraft.perVendorOverrides ?? {},
+        '__torchlink_draft_meta__',
+      ),
+    ).toBe(false);
+
+    const loaded = await store.getDraftRecord(scope, 'd_v221_html');
+    expect(loaded).not.toBeNull();
+    expect(loaded!.principalId).toBe('prn_real_human_owner');
+    expect(loaded!.draft.ownerBotId).toBe('bot_1');
+    expect(loaded!.draft.bodyHtml).toBe('<p>富文本<strong>正文</strong></p>');
+    expect(loaded!.draft.highRiskStatus).toBe('blocked_for_review');
+    expect(loaded!.draft.pauseReason).toBe('命中高危承诺护栏');
+    expect(loaded!.draft.triggeredPhrase).toBe('确认下单');
+    expect(loaded!.draft.perVendorOverrides?.['vendor@example.com']?.subject).toBe('定制主题');
+    // Internal storage key MUST NEVER leak into perVendorOverrides
+    expect(
+      Object.prototype.hasOwnProperty.call(
+        loaded!.draft.perVendorOverrides ?? {},
+        '__torchlink_draft_meta__',
+      ),
+    ).toBe(false);
+  });
 });

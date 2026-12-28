@@ -8,6 +8,19 @@ export * from './crypto/bot-certificate';
 export * from './webhooks/svix-verify';
 export * from './webhooks/resend-inbound-client';
 export * from './utils/idempotency';
+export { extractPlainTextFromHtml, sanitizeOutgoingHtml } from './utils/html-text-extractor';
+export {
+  formatBracketedRfcMessageId,
+  isValidMailSubject,
+  sanitizeReferencesHeaderList,
+  validateAndNormalizeRfcMessageId,
+} from './utils/mail-header-security';
+export {
+  evaluateInboundMessageVerification,
+  extractStrictSingleRfc5322Email,
+  isAuthenticLocalInternalDelivery,
+  type LocalInternalDeliveryCheckMeta,
+} from './utils/inbound-verification';
 export {
   ATTACHMENT_DOWNLOAD_CSP_HEADER,
   buildSafeContentDisposition,

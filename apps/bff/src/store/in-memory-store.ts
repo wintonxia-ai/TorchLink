@@ -72,6 +72,7 @@ import {
   doesThreadMatchSubjectAndSender,
   normalizeRfcIdForLookup,
 } from './inbound-helpers';
+import { sanitizeComposeDraftForReturn } from './draft-meta';
 
 function clone<T>(v: T): T {
   return structuredClone(v);
@@ -911,6 +912,39 @@ export class InMemoryTransactionalStore implements BffStore {
     return p ? clone(p) : null;
   }
 
+  async findActiveDraftOwnerPrincipalId(
+    tenantId: string,
+    legalEntityId: string,
+    preferredPrincipalId?: string,
+  ): Promise<string | null> {
+    const trimmedPreferred = preferredPrincipalId?.trim();
+    if (trimmedPreferred && !trimmedPreferred.startsWith('bot:')) {
+      const pref = this.principals.get(trimmedPreferred);
+      if (
+        pref &&
+        pref.status === 'active' &&
+        pref.tenant_id === tenantId &&
+        pref.legal_entity_id === legalEntityId
+      ) {
+        return pref.principal_id;
+      }
+    }
+    const candidates: PrincipalRecord[] = [];
+    for (const p of this.principals.values()) {
+      if (p.status === 'active' && p.tenant_id === tenantId && p.legal_entity_id === legalEntityId) {
+        candidates.push(p);
+      }
+    }
+    if (candidates.length === 0) return null;
+    const roleRank = (r: PrincipalRecord['primaryRole']) =>
+      r === 'manager' ? 0 : r === 'operator' ? 1 : 2;
+    candidates.sort((a, b) => {
+      const diff = roleRank(a.primaryRole) - roleRank(b.primaryRole);
+      return diff !== 0 ? diff : a.principal_id.localeCompare(b.principal_id);
+    });
+    return candidates[0]!.principal_id;
+  }
+
   async findPrincipalBySubjectInScope(
     tenantId: string,
     legalEntityId: string,
@@ -1402,7 +1436,7 @@ export class InMemoryTransactionalStore implements BffStore {
     for (const item of this.drafts.values()) {
       if (scopeEquals(item.scope, scope)) {
         result.push({
-          draft: clone(item.draft),
+          draft: sanitizeComposeDraftForReturn(item.draft),
           ...(item.principalId ? { principalId: item.principalId } : {}),
         });
       }
@@ -1416,7 +1450,7 @@ export class InMemoryTransactionalStore implements BffStore {
       return null;
     }
     return {
-      draft: clone(item.draft),
+      draft: sanitizeComposeDraftForReturn(item.draft),
       ...(item.principalId ? { principalId: item.principalId } : {}),
     };
   }
@@ -1426,14 +1460,17 @@ export class InMemoryTransactionalStore implements BffStore {
     draft: ComposeDraft,
     principalId?: string,
   ): Promise<ComposeDraft> {
-    const copy = clone(draft);
+    const copy = sanitizeComposeDraftForReturn(draft);
     const existing = this.drafts.get(copy.id);
+    if (existing && !scopeEquals(existing.scope, scope)) {
+      throw new Error('无权跨租户、跨法人或跨项目覆盖该草稿');
+    }
     this.drafts.set(copy.id, {
       scope: clone(scope),
       draft: copy,
       principalId: existing?.principalId ?? principalId,
     });
-    return clone(copy);
+    return sanitizeComposeDraftForReturn(copy);
   }
 
   async deleteDraft(scope: IsolationScope, draftId: string): Promise<void> {

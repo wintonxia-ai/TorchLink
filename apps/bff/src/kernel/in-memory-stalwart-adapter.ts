@@ -41,6 +41,7 @@ export interface InMemorySentEmailRecord {
   attachmentBlobs?: Record<string, Buffer>;
   calendarPart?: KernelCalendarPart;
   inReplyTo?: string;
+  references?: string[];
   submittedAt: string;
 }
 
@@ -349,6 +350,9 @@ export class InMemoryStalwartAdapter implements SelfHostedMailKernelAdapter {
           ...(clonedBlobs ? { attachmentBlobs: clonedBlobs } : {}),
           calendarPart: request.calendarPart,
           inReplyTo: request.inReplyTo,
+          ...(request.references && request.references.length > 0
+            ? { references: [...request.references] }
+            : {}),
           submittedAt: new Date().toISOString(),
         });
       }
@@ -360,6 +364,20 @@ export class InMemoryStalwartAdapter implements SelfHostedMailKernelAdapter {
     }
 
     const submissionId = `sub_st_${Date.now()}_${this.sentLog.length + 1}`;
+    const uploadedAttachmentBlobIds: Record<string, string> = {};
+    for (let idx = 0; idx < request.attachments.length; idx += 1) {
+      const att = request.attachments[idx]!;
+      const rawBytes = clonedBlobs?.[att.id] ?? clonedBlobs?.[att.sha256];
+      if (rawBytes && rawBytes.byteLength > 0) {
+        const sentBlobId = `blob_sent_${submissionId}_${idx + 1}`;
+        this.registerBlob(sentBlobId, rawBytes, {
+          contentType: att.contentType || 'application/octet-stream',
+          mailboxAddress: request.mailboxAddress,
+        });
+        uploadedAttachmentBlobIds[att.id] = sentBlobId;
+      }
+    }
+
     this.sentLog.push({
       actionId: request.actionId,
       stalwartSubmissionId: submissionId,
@@ -371,10 +389,18 @@ export class InMemoryStalwartAdapter implements SelfHostedMailKernelAdapter {
       subject: request.subject,
       bodyText: request.bodyText,
       bodyHtml: request.bodyHtml,
-      attachments: request.attachments.map((att) => ({ ...att })),
+      attachments: request.attachments.map((att) => ({
+        ...att,
+        ...(uploadedAttachmentBlobIds[att.id]
+          ? { blobId: uploadedAttachmentBlobIds[att.id], source: 'stalwart_jmap' as const }
+          : {}),
+      })),
       ...(clonedBlobs ? { attachmentBlobs: clonedBlobs } : {}),
       calendarPart: request.calendarPart,
       inReplyTo: request.inReplyTo,
+      ...(request.references && request.references.length > 0
+        ? { references: [...request.references] }
+        : {}),
       submittedAt: new Date().toISOString(),
     });
 
@@ -382,6 +408,7 @@ export class InMemoryStalwartAdapter implements SelfHostedMailKernelAdapter {
       outcome: 'accepted',
       stalwartSubmissionId: submissionId,
       rfc822MessageId: request.rfc822MessageId,
+      ...(Object.keys(uploadedAttachmentBlobIds).length > 0 ? { uploadedAttachmentBlobIds } : {}),
       detail: `Stalwart JMAP 已原子落盘 Sent 并受理外发 (${submissionId})`,
     };
   }
@@ -407,9 +434,21 @@ export class InMemoryStalwartAdapter implements SelfHostedMailKernelAdapter {
     return this.sentLog.some((item) => item.rfc822MessageId === rfc822MessageId);
   }
 
-  async listInboundMessages(mailboxAddress: string): Promise<KernelInboundMessage[]> {
+  async listInboundMessages(
+    mailboxAddress: string,
+    options?: { limit?: number },
+  ): Promise<KernelInboundMessage[]> {
     const lower = mailboxAddress.toLowerCase();
-    return this.inboundQueue.filter((m) => m.toEmail.toLowerCase() === lower);
+    const matched = this.inboundQueue.filter(
+      (m) =>
+        m.toEmail.toLowerCase() === lower ||
+        (m.toEmails?.some((e) => e.toLowerCase() === lower) ?? false) ||
+        (m.ccEmails?.some((e) => e.toLowerCase() === lower) ?? false),
+    );
+    if (typeof options?.limit === 'number' && Number.isInteger(options.limit) && options.limit > 0) {
+      return matched.slice(-options.limit);
+    }
+    return matched;
   }
 
   async downloadBlob(request: KernelDownloadBlobRequest): Promise<KernelDownloadBlobResult> {

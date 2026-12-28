@@ -348,7 +348,7 @@ describe('TorchLink V2.9: @torchlink/mcp-server Real Stdio Subprocess End-to-End
       // Only ping added 1 response line after initialize
       expect(mcp.rawStdoutLines.length).toBe(countBeforeNotify + 1);
 
-      // 3. tools/list -> 7 standard tools (including V2.20 torchlink_download_attachment)
+      // 3. tools/list -> all 13 standard V2.21 tools
       const toolsRes = await mcp.request('tools/list');
       const tools = (toolsRes.result?.tools as Array<{ name: string }>) ?? [];
       expect(tools.map((t) => t.name)).toEqual([
@@ -359,6 +359,12 @@ describe('TorchLink V2.9: @torchlink/mcp-server Real Stdio Subprocess End-to-End
         'torchlink_create_draft',
         'torchlink_send_email',
         'torchlink_list_templates',
+        'torchlink_update_thread',
+        'torchlink_read_draft',
+        'torchlink_delete_draft',
+        'torchlink_list_contacts',
+        'torchlink_mailbox_health',
+        'torchlink_internal_forward',
       ]);
 
       // 4. torchlink_whoami
@@ -1250,6 +1256,368 @@ describe('TorchLink V2.20: @torchlink/mcp-server torchlink_download_attachment E
       await mcp.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       fs.rmSync(mockDir, { recursive: true, force: true });
+    }
+  });
+
+  it('V2.21 stdio JSON-RPC E2E: verifies all 13 tools including update_thread, draft full lifecycle (read/delete/send_email(draftId)), list_contacts (internal_bot), mailbox_health, internal_forward, list_threads(offset), read_thread(to/cc), and Sent attachment re-download', async () => {
+    const v221Scope = {
+      tenantId: 'tnt_mcp_v221',
+      legalEntityId: 'le_mcp_v221',
+      projectId: 'proj_mcp_v221',
+    };
+    const v221Store = new InMemoryTransactionalStore();
+    const v221Kernel = new InMemoryStalwartAdapter();
+    const { app: v221App } = await createBffServer({
+      store: v221Store,
+      kernel: v221Kernel,
+      security: { hostAssertionSecret: TEST_HS256_SECRET },
+    });
+    const v221Address = await v221App.listen({ port: 0, host: '127.0.0.1' });
+    const v221Dir = fs.mkdtempSync(path.join(os.tmpdir(), 'torchlink-mcp-v221-'));
+
+    const createApproveBot = async (name: string, mailbox: string, role: string) => {
+      const cRes = await fetch(`${v221Address}/api/v1/bots`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-torchlink-host-assertion': makeHostToken(v221Scope),
+        },
+        body: JSON.stringify({ name, role, mailbox }),
+      });
+      expect(cRes.status).toBe(200);
+      const { id } = (await cRes.json()) as { id: string };
+      const aRes = await fetch(`${v221Address}/api/v1/bots/${id}/approve`, {
+        method: 'POST',
+        headers: { 'x-torchlink-host-assertion': makeHostToken(v221Scope) },
+      });
+      expect(aRes.status).toBe(200);
+      const iRes = await fetch(`${v221Address}/api/v1/bots/${id}/gateway-token/issue`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-torchlink-host-assertion': makeHostToken(v221Scope),
+        },
+        body: JSON.stringify({ label: `v221-${name}` }),
+      });
+      expect(iRes.status).toBe(200);
+      const { gatewayToken } = (await iRes.json()) as { gatewayToken: string };
+      return { id, gatewayToken };
+    };
+
+    try {
+      const botA = await createApproveBot('增长官A', 'growth-a@company.example', '增长运营');
+      const botLegal = await createApproveBot('法务官B', 'legal-b@company.example', '合同法务');
+
+      // Seed 3 inbound threads for offset pagination & update_thread & internal_forward
+      for (let i = 1; i <= 3; i += 1) {
+        await v221Store.saveMailThread(v221Scope, {
+          id: `m_v221_in_${i}`,
+          folder: 'inbox',
+          unread: true,
+          pending: true,
+          starred: false,
+          labels: [{ id: 'tag-inbound', name: '外部来信', color: '#0f766e' }],
+          fromName: `客户${i}`,
+          fromEmail: `client${i}@partner.example`,
+          participants: [`client${i}@partner.example`, 'growth-a@company.example', 'cc-team@partner.example'],
+          timeLabel: '09:30',
+          subject: `V2.21 客户询盘 #${i}`,
+          snippet: `询盘摘要 ${i}`,
+          verificationLevel: 'E1',
+          verifyLabel: '域认证通过 · 代表权未核实',
+          botHandling: true,
+          botId: botA.id,
+          botName: '增长官A',
+          botQueuedAutoReplies: 0,
+          humanTakenOver: false,
+          noticeType: 'none',
+          noticeText: '',
+          messages: [
+            {
+              id: `msg_v221_in_${i}`,
+              outgoing: false,
+              senderDisplay: `客户${i}`,
+              senderEmail: `client${i}@partner.example`,
+              to: ['growth-a@company.example'],
+              cc: ['cc-team@partner.example'],
+              rfcMessageId: `<v221-in-${i}@partner.example>`,
+              timeLabel: '09:30',
+              sentAtIso: `2026-12-28T0${i}:30:00.000Z`,
+              bodyText: `正文包含外链 https://tracker.example/x 和关键词 V221_SEARCH_TOKEN_${i}`,
+              attachments: [],
+            },
+          ],
+          securityDetails: {
+            atSendTime: 'SPF/DKIM pass',
+            currentStatus: 'ok',
+            coverageGap: 'none',
+            inboundDomainCheck: { level: 'E1', spf: 'pass', dkim: 'pass', dmarc: 'pass', summary: 'ok' },
+          },
+        });
+      }
+
+      const cfgPath = path.join(v221Dir, 'v221-cfg.json');
+      fs.writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          bffUrl: v221Address,
+          botCredential: botA.gatewayToken,
+          timeoutMs: 10_000,
+        }),
+        'utf8',
+      );
+
+      const mcp = new StdioMcpTestClient(cfgPath);
+      try {
+        await mcp.request('initialize', {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'v221-e2e', version: '1.0.0' },
+        });
+        mcp.notify('notifications/initialized');
+
+        // 1. tools/list has all 13 tools
+        const listTools = await mcp.request('tools/list');
+        expect((listTools.result?.tools as unknown[]).length).toBe(13);
+
+        // 2. torchlink_list_threads with offset pagination
+        const page1Res = await mcp.request('tools/call', {
+          name: 'torchlink_list_threads',
+          arguments: { folder: 'inbox', limit: 2, offset: 0 },
+        });
+        const page1 = JSON.parse((page1Res.result?.content as Array<{ text: string }>)[0]!.text) as {
+          total: number;
+          count: number;
+          hasMore: boolean;
+          nextOffset: number | null;
+        };
+        expect(page1.total).toBe(3);
+        expect(page1.count).toBe(2);
+        expect(page1.hasMore).toBe(true);
+        expect(page1.nextOffset).toBe(2);
+
+        // 3. torchlink_read_thread displays to/cc & verification level
+        const readRes = await mcp.request('tools/call', {
+          name: 'torchlink_read_thread',
+          arguments: { threadId: 'm_v221_in_1' },
+        });
+        const readText = (readRes.result?.content as Array<{ text: string }>)[0]!.text;
+        expect(readText).toContain('[MESSAGE RECIPIENTS (TO / CC)]');
+        expect(readText).toContain('cc-team@partner.example');
+        expect(readText).toContain('身份核验等级：E1');
+
+        // 4. torchlink_update_thread
+        const updRes = await mcp.request('tools/call', {
+          name: 'torchlink_update_thread',
+          arguments: {
+            threadId: 'm_v221_in_1',
+            unread: false,
+            starred: true,
+            pending: false,
+            addLabels: ['重点报价'],
+          },
+        });
+        const updJson = JSON.parse((updRes.result?.content as Array<{ text: string }>)[0]!.text) as {
+          unread: boolean;
+          starred: boolean;
+          labels: Array<{ name: string }>;
+        };
+        expect(updJson.unread).toBe(false);
+        expect(updJson.starred).toBe(true);
+        expect(updJson.labels.some((l) => l.name === '重点报价')).toBe(true);
+
+        // 5. Draft lifecycle: create_draft(bodyHtml) -> read_draft -> send_email({ draftId }) auto-backfill -> delete_draft
+        const drfRes = await mcp.request('tools/call', {
+          name: 'torchlink_create_draft',
+          arguments: {
+            to: ['client1@partner.example'],
+            cc: ['cc-team@partner.example'],
+            subject: 'V2.21 草稿自动回填发送',
+            bodyText: '您好，这是由草稿回填发出的邮件。',
+            bodyHtml: '<p>您好，这是由<strong>草稿回填</strong>发出的邮件。</p>',
+          },
+        });
+        const drf1Id = (
+          JSON.parse((drfRes.result?.content as Array<{ text: string }>)[0]!.text) as { draftId: string }
+        ).draftId;
+
+        const readDrfRes = await mcp.request('tools/call', {
+          name: 'torchlink_read_draft',
+          arguments: { draftId: drf1Id },
+        });
+        const readDrfJson = JSON.parse(
+          (readDrfRes.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as { bodyHtml: string; highRiskStatus: string };
+        expect(readDrfJson.bodyHtml).toContain('<strong>草稿回填</strong>');
+        expect(readDrfJson.highRiskStatus).toBe('none');
+
+        const sendDraftRes = await mcp.request('tools/call', {
+          name: 'torchlink_send_email',
+          arguments: { draftId: drf1Id },
+        });
+        expect(sendDraftRes.result?.isError).not.toBe(true);
+        const sendDraftJson = JSON.parse(
+          (sendDraftRes.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as { to: string[]; subject: string; deliveryStatus: string };
+        expect(sendDraftJson.to).toEqual(['client1@partner.example']);
+        expect(sendDraftJson.subject).toBe('V2.21 草稿自动回填发送');
+        expect(sendDraftJson.deliveryStatus).toBe('accepted');
+
+        // Create second draft & delete via torchlink_delete_draft
+        const drf2Res = await mcp.request('tools/call', {
+          name: 'torchlink_create_draft',
+          arguments: {
+            to: ['client2@partner.example'],
+            subject: '待删除草稿',
+            bodyText: '稍后删除',
+          },
+        });
+        const drf2Id = (
+          JSON.parse((drf2Res.result?.content as Array<{ text: string }>)[0]!.text) as { draftId: string }
+        ).draftId;
+        const delDrfRes = await mcp.request('tools/call', {
+          name: 'torchlink_delete_draft',
+          arguments: { draftId: drf2Id },
+        });
+        const delDrfJson = JSON.parse(
+          (delDrfRes.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as { deleted: boolean };
+        expect(delDrfJson.deleted).toBe(true);
+
+        // 6. torchlink_list_contacts projects active internal_bot
+        const contactsRes = await mcp.request('tools/call', {
+          name: 'torchlink_list_contacts',
+          arguments: { type: 'internal_bot', search: '法务' },
+        });
+        const contactsJson = JSON.parse(
+          (contactsRes.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as { contacts: Array<{ internalBotId: string; primaryEmail: string }> };
+        expect(contactsJson.contacts).toHaveLength(1);
+        expect(contactsJson.contacts[0]!.internalBotId).toBe(botLegal.id);
+        expect(contactsJson.contacts[0]!.primaryEmail).toBe('legal-b@company.example');
+
+        // 7. torchlink_mailbox_health
+        const healthRes = await mcp.request('tools/call', {
+          name: 'torchlink_mailbox_health',
+          arguments: {},
+        });
+        const healthJson = JSON.parse(
+          (healthRes.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as { overallSyncState: string; kernelHealth: { healthy: boolean } };
+        expect(healthJson.overallSyncState).toBe('synced');
+        expect(healthJson.kernelHealth.healthy).toBe(true);
+
+        // 8. torchlink_internal_forward
+        const fwdRes = await mcp.request('tools/call', {
+          name: 'torchlink_internal_forward',
+          arguments: {
+            threadId: 'm_v221_in_1',
+            targetBotId: botLegal.id,
+            internalNote: '请法务官B协助核对客户条款',
+          },
+        });
+        expect(fwdRes.result?.isError).not.toBe(true);
+        const fwdJson = JSON.parse((fwdRes.result?.content as Array<{ text: string }>)[0]!.text) as {
+          hopCount: number;
+          externalRecipientsStripped: boolean;
+          targetBotId: string;
+        };
+        expect(fwdJson.hopCount).toBe(1);
+        expect(fwdJson.externalRecipientsStripped).toBe(true);
+        expect(fwdJson.targetBotId).toBe(botLegal.id);
+
+        // 9. Send email with expanded MIME extension (.yaml) and re-download Sent attachment via torchlink_download_attachment!
+        const yamlPath = path.join(v221Dir, 'release-spec.yaml');
+        const yamlBytes = Buffer.from('version: 2.21\nservice: torchlink\n', 'utf8');
+        const yamlSha = crypto.createHash('sha256').update(yamlBytes).digest('hex');
+        fs.writeFileSync(yamlPath, yamlBytes);
+
+        const sendAttRes = await mcp.request('tools/call', {
+          name: 'torchlink_send_email',
+          arguments: {
+            to: ['client1@partner.example'],
+            subject: 'Sent 附件复核闭环',
+            bodyText: '请查收 YAML 配置文件。',
+            attachments: [{ path: yamlPath }],
+          },
+        });
+        expect(sendAttRes.result?.isError).not.toBe(true);
+        const sendAttJson = JSON.parse(
+          (sendAttRes.result?.content as Array<{ text: string }>)[0]!.text,
+        ) as {
+          threadId: string;
+          sentMessageId: string;
+          attachments: Array<{ id: string; contentType: string; downloadable: boolean }>;
+        };
+        expect(sendAttJson.attachments[0]!.contentType).toBe('application/yaml');
+        expect(sendAttJson.attachments[0]!.downloadable).toBe(true);
+
+        const redownloadPath = path.join(v221Dir, 'redownloaded-spec.yaml');
+        const dlRes = await mcp.request('tools/call', {
+          name: 'torchlink_download_attachment',
+          arguments: {
+            threadId: sendAttJson.threadId,
+            messageId: sendAttJson.sentMessageId,
+            attachmentId: sendAttJson.attachments[0]!.id,
+            savePath: redownloadPath,
+          },
+        });
+        expect(dlRes.result?.isError).not.toBe(true);
+        const dlJson = JSON.parse((dlRes.result?.content as Array<{ text: string }>)[0]!.text) as {
+          savedPath: string;
+          sha256: string;
+          sizeBytes: number;
+        };
+        expect(dlJson.sha256).toBe(yamlSha);
+        expect(dlJson.sizeBytes).toBe(yamlBytes.byteLength);
+        expect(fs.readFileSync(dlJson.savedPath).equals(yamlBytes)).toBe(true);
+
+        // 10. [P1-5] .xml attachment is blocked locally by MCP server (bidirectional policy alignment)
+        const xmlPath = path.join(v221Dir, 'active-feed.xml');
+        fs.writeFileSync(xmlPath, '<root>test</root>', 'utf8');
+        const xmlRes = await mcp.request('tools/call', {
+          name: 'torchlink_send_email',
+          arguments: {
+            to: ['client1@partner.example'],
+            subject: '测试 XML 阻断',
+            bodyText: '不应发出 XML 附件',
+            attachments: [{ path: xmlPath }],
+          },
+        });
+        expect(xmlRes.result?.isError).toBe(true);
+        const xmlErr = JSON.parse((xmlRes.result?.content as Array<{ text: string }>)[0]!.text) as {
+          blockedBy: string;
+        };
+        expect(xmlErr.blockedBy).toBe('forbidden_attachment_extension');
+
+        // 11. [P2-3] Explicit empty bodyHtml="" overrides and clears draft bodyHtml over MCP
+        const clearDrfRes = await mcp.request('tools/call', {
+          name: 'torchlink_create_draft',
+          arguments: {
+            to: ['client1@partner.example'],
+            subject: '清空 HTML 覆盖测试',
+            bodyText: '纯文本',
+            bodyHtml: '<p>待清空 HTML</p>',
+          },
+        });
+        const clearDrfId = (
+          JSON.parse((clearDrfRes.result?.content as Array<{ text: string }>)[0]!.text) as {
+            draftId: string;
+          }
+        ).draftId;
+        const sentCountBeforeClear = v221Kernel.getSentEmails().length;
+        const clearSendRes = await mcp.request('tools/call', {
+          name: 'torchlink_send_email',
+          arguments: { draftId: clearDrfId, bodyHtml: '' },
+        });
+        expect(clearSendRes.result?.isError).not.toBe(true);
+        expect(v221Kernel.getSentEmails()[sentCountBeforeClear]!.bodyHtml).toBeUndefined();
+      } finally {
+        await mcp.close();
+      }
+    } finally {
+      await v221App.close();
+      fs.rmSync(v221Dir, { recursive: true, force: true });
     }
   });
 });

@@ -462,6 +462,16 @@ export interface BffStore {
     subject: string,
   ): Promise<PrincipalRecord | null>;
   /**
+   * V2.21 P0-1: Resolves a real active `principal_id` row in `principals` within `(tenantId, legalEntityId)`
+   * so Bot-created `compose_drafts` satisfy PG16 FK `principal_id REFERENCES principals(principal_id)`
+   * without writing synthetic `bot:*` values.
+   */
+  findActiveDraftOwnerPrincipalId(
+    tenantId: string,
+    legalEntityId: string,
+    preferredPrincipalId?: string,
+  ): Promise<string | null>;
+  /**
    * V2.13: Strictly same-(tenant_id, legal_entity_id) active internal sender lookup by normalized email.
    * Checks active `principals` (`status = 'active'`) and active `bot_identities` (`lifecycle_state = 'active'`).
    * NEVER matches across tenants, across legal entities, or disabled/revoked identities.

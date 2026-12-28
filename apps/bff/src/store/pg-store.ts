@@ -73,6 +73,11 @@ import {
   doesThreadMatchSubjectAndSender,
   normalizeRfcIdForLookup,
 } from './inbound-helpers';
+import {
+  extractDraftOverridesAndMeta,
+  sanitizeComposeDraftForReturn,
+  serializeDraftOverridesAndMeta,
+} from './draft-meta';
 
 export interface PgClientLike {
   query(text: string, values?: unknown[]): Promise<Pick<QueryResult, 'rows' | 'rowCount'>>;
@@ -169,6 +174,45 @@ export class PgBffStore implements BffStore {
     );
     const row = res.rows[0];
     return row ? mapPrincipalRow(row) : null;
+  }
+
+  async findActiveDraftOwnerPrincipalId(
+    tenantId: string,
+    legalEntityId: string,
+    preferredPrincipalId?: string,
+  ): Promise<string | null> {
+    const trimmedPreferred = preferredPrincipalId?.trim();
+    if (trimmedPreferred && !trimmedPreferred.startsWith('bot:')) {
+      const prefRes = await this.pool.query(
+        `SELECT principal_id
+           FROM principals
+          WHERE principal_id = $1
+            AND tenant_id = $2
+            AND legal_entity_id = $3
+            AND status = 'active'
+          LIMIT 1`,
+        [trimmedPreferred, tenantId, legalEntityId],
+      );
+      if (prefRes.rows[0]?.principal_id) {
+        return String(prefRes.rows[0].principal_id);
+      }
+    }
+
+    const res = await this.pool.query(
+      `SELECT principal_id
+         FROM principals
+        WHERE tenant_id = $1
+          AND legal_entity_id = $2
+          AND status = 'active'
+        ORDER BY CASE primary_role
+          WHEN 'manager' THEN 0
+          WHEN 'operator' THEN 1
+          ELSE 2
+        END, principal_id ASC
+        LIMIT 1`,
+      [tenantId, legalEntityId],
+    );
+    return res.rows[0]?.principal_id ? String(res.rows[0].principal_id) : null;
   }
 
   async findActiveInternalSenderByEmailInLegalEntity(
@@ -941,14 +985,17 @@ export class PgBffStore implements BffStore {
         JSON.stringify(draft.attachments),
         Boolean(draft.botOriginated),
         Boolean(draft.approvedByHuman),
-        draft.perVendorOverrides ? JSON.stringify(draft.perVendorOverrides) : null,
+        (() => {
+          const serialized = serializeDraftOverridesAndMeta(draft);
+          return serialized ? JSON.stringify(serialized) : null;
+        })(),
         draft.updatedAt,
       ],
     );
     if (Number(res.rowCount ?? 0) !== 1) {
       throw new Error('无权跨租户、跨法人或跨项目覆盖该草稿');
     }
-    return structuredClone(draft);
+    return sanitizeComposeDraftForReturn(draft);
   }
 
   async deleteDraft(scope: IsolationScope, draftId: string): Promise<void> {
@@ -3766,16 +3813,20 @@ function mapMailThreadRow(row: Record<string, unknown>): MailThread {
 }
 
 function mapDraftRow(row: Record<string, unknown>): ComposeDraft {
+  const { perVendorOverrides, meta } = extractDraftOverridesAndMeta(row.per_vendor_overrides_json);
+
   return {
     id: String(row.draft_id),
     mode: row.mode as ComposeDraft['mode'],
     threadId: row.thread_id ? String(row.thread_id) : undefined,
     senderMode: row.sender_mode as ComposeDraft['senderMode'],
     botId: row.bot_id ? String(row.bot_id) : undefined,
+    ...(meta.ownerBotId ? { ownerBotId: meta.ownerBotId } : {}),
     to: String(row.to_addr ?? ''),
     cc: row.cc_addr ? String(row.cc_addr) : undefined,
     subject: String(row.subject ?? ''),
     body: String(row.body ?? ''),
+    ...(meta.bodyHtml ? { bodyHtml: meta.bodyHtml } : {}),
     quotedText: row.quoted_text ? String(row.quoted_text) : undefined,
     attachments: Array.isArray(row.attachments_json)
       ? (row.attachments_json as ComposeDraft['attachments'])
@@ -3786,10 +3837,10 @@ function mapDraftRow(row: Record<string, unknown>): ComposeDraft {
         : String(row.updated_at ?? new Date().toISOString()),
     botOriginated: Boolean(row.bot_originated),
     approvedByHuman: Boolean(row.approved_by_human),
-    perVendorOverrides:
-      row.per_vendor_overrides_json && typeof row.per_vendor_overrides_json === 'object'
-        ? (row.per_vendor_overrides_json as ComposeDraft['perVendorOverrides'])
-        : undefined,
+    ...(meta.highRiskStatus ? { highRiskStatus: meta.highRiskStatus } : {}),
+    ...(meta.pauseReason ? { pauseReason: meta.pauseReason } : {}),
+    ...(meta.triggeredPhrase ? { triggeredPhrase: meta.triggeredPhrase } : {}),
+    perVendorOverrides,
   };
 }
 

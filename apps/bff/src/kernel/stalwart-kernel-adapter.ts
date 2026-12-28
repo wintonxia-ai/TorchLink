@@ -7,6 +7,13 @@ import type {
 } from '@torchlink/core-sdk';
 import { sanitizeSenderDisplayName } from '../auth/host-assertion';
 import { MAX_ICS_BYTES } from '../calendar/ics-engine';
+import { extractPlainTextFromHtml } from '../utils/html-text-extractor';
+import {
+  isValidMailSubject,
+  MAX_REFERENCES_COUNT,
+  sanitizeReferencesHeaderList,
+  validateAndNormalizeRfcMessageId,
+} from '../utils/mail-header-security';
 import { parseAndStripCalDavIcsResponse } from './private-calendar-sanitizer';
 import {
   isValidJmapBlobId,
@@ -41,6 +48,8 @@ export interface StalwartKernelConfig {
   requestTimeoutMs?: number;
   /** V2.15 P2-3: Per-chunk idle timeout while streaming attachment blobs (default 30_000ms) */
   downloadIdleTimeoutMs?: number;
+  /** V2.21: Configurable inbound sync pull limit (default 50, bounded 1..100) */
+  inboundSyncLimit?: number;
   fetchImpl?: typeof fetch;
 }
 
@@ -190,7 +199,13 @@ export function buildImipMimeMessage(params: {
     ? `${formatRfc5322DisplayName(params.toDisplay.trim())} <${toEmail}>`
     : `<${toEmail}>`;
 
-  const normMsgId = normalizeRfc822MessageId(params.rfc822MessageId);
+  if (!isValidMailSubject(params.subject)) {
+    throw new Error('fail-closed: iMIP 邮件主题包含非法控制字符或超过长度上限');
+  }
+  const normMsgId = validateAndNormalizeRfcMessageId(params.rfc822MessageId);
+  if (!normMsgId) {
+    throw new Error('fail-closed: iMIP 邮件 Message-ID 格式非法或包含注入字符');
+  }
   const msgIdHeader = `<${normMsgId}>`;
   const dateHeader = (params.date ?? new Date()).toUTCString();
   const filename = sanitizeIcsFilename(params.filename);
@@ -399,6 +414,7 @@ export class StalwartKernelAdapter implements SelfHostedMailKernelAdapter {
   private readonly adminAuthHeader: string;
   private readonly timeoutMs: number;
   private readonly downloadIdleTimeoutMs: number;
+  private readonly inboundSyncLimit: number;
   private readonly fetchImpl: typeof fetch;
   /** Per-mailbox JMAP session cache to avoid cross-mailbox account confusion */
   private cachedSessions = new Map<string, CachedJmapSession>();
@@ -423,6 +439,10 @@ export class StalwartKernelAdapter implements SelfHostedMailKernelAdapter {
     this.trustedAuthservId = config.trustedAuthservId;
     this.timeoutMs = config.requestTimeoutMs ?? 5000;
     this.downloadIdleTimeoutMs = config.downloadIdleTimeoutMs ?? 30_000;
+    this.inboundSyncLimit =
+      typeof config.inboundSyncLimit === 'number' && Number.isInteger(config.inboundSyncLimit)
+        ? Math.max(1, Math.min(100, config.inboundSyncLimit))
+        : 50;
     this.fetchImpl = config.fetchImpl ?? globalThis.fetch.bind(globalThis);
   }
 
@@ -725,6 +745,60 @@ export class StalwartKernelAdapter implements SelfHostedMailKernelAdapter {
   }
 
   async submitEmail(request: KernelSubmitEmailRequest): Promise<KernelSubmitEmailResult> {
+    // V2.21 P0-2: Fail-closed header injection gate BEFORE any session/blob/JMAP call
+    if (!isValidMailSubject(request.subject)) {
+      return {
+        outcome: 'rejected',
+        rejectReason: 'invalid_subject_header',
+        rfc822MessageId: request.rfc822MessageId,
+        detail: 'fail-closed 拒发：邮件主题包含非法控制字符（CR/LF/NUL）或超过长度上限',
+      };
+    }
+    const validatedMessageId = validateAndNormalizeRfcMessageId(request.rfc822MessageId);
+    if (!validatedMessageId) {
+      return {
+        outcome: 'rejected',
+        rejectReason: 'invalid_message_id_header',
+        rfc822MessageId: request.rfc822MessageId,
+        detail: 'fail-closed 拒发：Message-ID 格式非法或包含控制字符/尖括号注入',
+      };
+    }
+    let validatedInReplyTo: string | undefined;
+    if (request.inReplyTo !== undefined) {
+      const normalized = validateAndNormalizeRfcMessageId(request.inReplyTo);
+      if (!normalized) {
+        return {
+          outcome: 'rejected',
+          rejectReason: 'invalid_in_reply_to_header',
+          rfc822MessageId: request.rfc822MessageId,
+          detail: 'fail-closed 拒发：In-Reply-To 头包含非法控制字符或格式不合法',
+        };
+      }
+      validatedInReplyTo = normalized;
+    }
+    let validatedReferences: string[] = [];
+    if (request.references && request.references.length > 0) {
+      if (request.references.length > MAX_REFERENCES_COUNT) {
+        return {
+          outcome: 'rejected',
+          rejectReason: 'invalid_references_header',
+          rfc822MessageId: request.rfc822MessageId,
+          detail: `fail-closed 拒发：References 头条目数超过上限（最多 ${MAX_REFERENCES_COUNT} 条）`,
+        };
+      }
+      for (const ref of request.references) {
+        if (!validateAndNormalizeRfcMessageId(ref)) {
+          return {
+            outcome: 'rejected',
+            rejectReason: 'invalid_references_header',
+            rfc822MessageId: request.rfc822MessageId,
+            detail: 'fail-closed 拒发：References 头包含非法控制字符、空白或尖括号注入',
+          };
+        }
+      }
+      validatedReferences = sanitizeReferencesHeaderList(request.references, { bracketed: false });
+    }
+
     if (request.calendarPart) {
       return this.submitCalendarInvitationEmail({
         actionId: request.actionId,
@@ -834,6 +908,7 @@ export class StalwartKernelAdapter implements SelfHostedMailKernelAdapter {
       name: string;
       disposition: 'attachment';
     }> = [];
+    const uploadedAttachmentBlobIds: Record<string, string> = {};
 
     if (request.attachments.length > 0 && uploadUrl) {
       const resolvedUploadUrl = uploadUrl.replace(/\{accountId\}/g, encodeURIComponent(accountId));
@@ -904,6 +979,7 @@ export class StalwartKernelAdapter implements SelfHostedMailKernelAdapter {
             name: att.name,
             disposition: 'attachment',
           });
+          uploadedAttachmentBlobIds[att.id] = uploadedBlobId;
         } catch (err) {
           return {
             outcome: 'rejected',
@@ -934,8 +1010,9 @@ export class StalwartKernelAdapter implements SelfHostedMailKernelAdapter {
         to: [{ email: request.to }],
         cc: (request.cc ?? []).map((email) => ({ email })),
         subject: request.subject,
-        messageId: [normalizeRfc822MessageId(request.rfc822MessageId)],
-        inReplyTo: request.inReplyTo ? [normalizeRfc822MessageId(request.inReplyTo)] : undefined,
+        messageId: [validatedMessageId],
+        inReplyTo: validatedInReplyTo ? [validatedInReplyTo] : undefined,
+        ...(validatedReferences.length > 0 ? { references: validatedReferences } : {}),
         bodyValues: {
           body: { value: request.bodyText, isEncodingProblem: false, isTruncated: false },
           ...(request.bodyHtml
@@ -1040,6 +1117,7 @@ export class StalwartKernelAdapter implements SelfHostedMailKernelAdapter {
         outcome: 'accepted',
         stalwartSubmissionId: submissionId,
         rfc822MessageId: request.rfc822MessageId,
+        ...(Object.keys(uploadedAttachmentBlobIds).length > 0 ? { uploadedAttachmentBlobIds } : {}),
         detail: `Stalwart JMAP EmailSubmission/set 已受理 (${submissionId}，identityId=${identityId}，附件数=${uploadedAttachments.length})`,
       };
     } catch (err) {
@@ -1371,8 +1449,15 @@ export class StalwartKernelAdapter implements SelfHostedMailKernelAdapter {
   /**
    * Real JMAP inbound message pull: Mailbox/get(inbox) -> Email/query(inMailbox) -> Email/get.
    */
-  async listInboundMessages(mailboxAddress: string): Promise<KernelInboundMessage[]> {
+  async listInboundMessages(
+    mailboxAddress: string,
+    options?: { limit?: number },
+  ): Promise<KernelInboundMessage[]> {
     try {
+      const effectiveLimit =
+        typeof options?.limit === 'number' && Number.isInteger(options.limit)
+          ? Math.max(1, Math.min(100, options.limit))
+          : this.inboundSyncLimit;
       const session = await this.discoverJmapSession(mailboxAddress);
       const { accountId, downloadUrl } = session;
       const mbResp = await this.jmapCall(
@@ -1408,7 +1493,7 @@ export class StalwartKernelAdapter implements SelfHostedMailKernelAdapter {
               accountId,
               filter: { inMailbox: inboxId },
               sort: [{ property: 'receivedAt', isAscending: false }],
-              limit: 20,
+              limit: effectiveLimit,
             },
             'qIn',
           ],
@@ -1423,15 +1508,19 @@ export class StalwartKernelAdapter implements SelfHostedMailKernelAdapter {
                 'from',
                 'sender',
                 'to',
+                'cc',
                 'subject',
                 'receivedAt',
                 'textBody',
+                'htmlBody',
                 'bodyStructure',
                 'bodyValues',
                 'headers',
                 'attachments',
               ],
               fetchTextBodyValues: true,
+              fetchHTMLBodyValues: true,
+              maxBodyValueBytes: 262_144,
             },
             'gIn',
           ],
@@ -1444,11 +1533,37 @@ export class StalwartKernelAdapter implements SelfHostedMailKernelAdapter {
         const fromArr = (item.from as Array<{ name?: string; email?: string }>) ?? [];
         const senderArr = (item.sender as Array<{ name?: string; email?: string }>) ?? [];
         const toArr = (item.to as Array<{ email?: string }>) ?? [];
+        const ccArr = (item.cc as Array<{ email?: string }>) ?? [];
         const msgIds = (item.messageId as string[]) ?? [];
         const textBodyParts = (item.textBody as Array<{ partId?: string }>) ?? [];
+        const htmlBodyParts = (item.htmlBody as Array<{ partId?: string }>) ?? [];
         const bodyValues = (item.bodyValues as Record<string, { value?: string }>) ?? {};
-        const firstPartId = textBodyParts[0]?.partId;
-        const bodyText = (firstPartId && bodyValues[firstPartId]?.value) || '';
+        const plainSegments = textBodyParts
+          .map((p) => (p.partId ? bodyValues[p.partId]?.value : undefined))
+          .filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+        let bodyText = plainSegments.join('\n').trim();
+        if (!bodyText && htmlBodyParts.length > 0) {
+          const htmlSegments = htmlBodyParts
+            .map((p) => (p.partId ? bodyValues[p.partId]?.value : undefined))
+            .filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+          if (htmlSegments.length > 0) {
+            bodyText = extractPlainTextFromHtml(htmlSegments.join('\n'));
+          }
+        }
+        const toEmails = Array.from(
+          new Set(
+            toArr
+              .map((entry) => entry.email?.trim().toLowerCase() ?? '')
+              .filter((e) => e.length > 0),
+          ),
+        );
+        const ccEmails = Array.from(
+          new Set(
+            ccArr
+              .map((entry) => entry.email?.trim().toLowerCase() ?? '')
+              .filter((e) => e.length > 0),
+          ),
+        );
         const rawHeaders =
           (item.headers as Array<{ name: string; value: string }>) ?? [];
         const rawAttachments: Array<{
@@ -1547,7 +1662,9 @@ export class StalwartKernelAdapter implements SelfHostedMailKernelAdapter {
           fromCount: fromArr.length,
           rawFromHeaderCount,
           senderEmail,
-          toEmail: toArr[0]?.email || mailboxAddress,
+          toEmail: toEmails[0] || mailboxAddress,
+          ...(toEmails.length > 0 ? { toEmails } : {}),
+          ...(ccEmails.length > 0 ? { ccEmails } : {}),
           subject: String(item.subject ?? '(无主题)'),
           bodyText,
           sentAtIso: String(item.receivedAt ?? new Date().toISOString()),

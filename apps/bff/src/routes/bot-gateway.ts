@@ -17,9 +17,8 @@ import {
 } from '@torchlink/core-sdk';
 import { sanitizeSenderDisplayName } from '../auth/host-assertion';
 import { timingSafeSecretEqual, type SecurityOptions } from '../auth/security';
-import { parseTrustedInboundAuthResults } from '../kernel/private-calendar-sanitizer';
 import { KernelBlobDownloadError, type SelfHostedMailKernelAdapter } from '../kernel/types';
-import type { BffStore, BotEntity, IsolationScope } from '../store/types';
+import type { BffStore, BotEntity, IsolationScope, StoredDraftRecord } from '../store/types';
 import {
   ATTACHMENT_DOWNLOAD_CSP_HEADER,
   buildSafeContentDisposition,
@@ -30,6 +29,13 @@ import {
   isAttachmentDownloadable,
   resolveSafeAttachmentMimeType,
 } from '../utils/attachment-security';
+import { extractPlainTextFromHtml, sanitizeOutgoingHtml } from '../utils/html-text-extractor';
+import { evaluateInboundMessageVerification } from '../utils/inbound-verification';
+import {
+  formatBracketedRfcMessageId,
+  isValidMailSubject,
+  sanitizeReferencesHeaderList,
+} from '../utils/mail-header-security';
 
 export interface BotGatewayRouteDeps {
   store: BffStore;
@@ -91,6 +97,7 @@ const FORBIDDEN_ATTACHMENT_EXTENSIONS = new Set([
   '.htm',
   '.xhtml',
   '.svg',
+  '.xml',
 ]);
 
 const FORBIDDEN_ATTACHMENT_MIMES = new Set([
@@ -110,6 +117,8 @@ const FORBIDDEN_ATTACHMENT_MIMES = new Set([
   'text/html',
   'application/xhtml+xml',
   'image/svg+xml',
+  'application/xml',
+  'text/xml',
 ]);
 
 const EMAIL_ADDRESS_REGEX =
@@ -128,10 +137,14 @@ const SUPPORTED_GATEWAY_ACTIONS = [
   'list_threads',
   'read_thread',
   'read_thread_sanitized',
+  'update_thread',
   'create_draft',
+  'read_draft',
+  'delete_draft',
   'send_email',
   'reply_thread',
   'send_reply',
+  'internal_forward',
   'list_templates',
   'list_contacts',
   'query_free_busy',
@@ -139,6 +152,11 @@ const SUPPORTED_GATEWAY_ACTIONS = [
   'prepare_draft_intent',
   'check_mailbox_status',
 ] as const;
+
+const MAX_THREAD_LABELS_PER_MUTATION = 10;
+const MAX_SINGLE_LABEL_LENGTH = 40;
+const MAX_INTERNAL_FORWARD_NOTE_LENGTH = 2000;
+const MAX_INTERNAL_FORWARD_HOPS = 3;
 
 const RecipientListInputSchema = z.union([
   z.array(z.string()),
@@ -150,6 +168,8 @@ const BotGatewayAttachmentInputSchema = z.object({
   contentType: z.string(),
   contentBase64: z.string(),
 });
+
+const ContactGroupFilterSchema = z.enum(['all', 'vendor', 'external', 'internal_bot', 'bot']);
 
 const BotGatewayExecuteBodySchema = z.object({
   // Optional in Per-Bot credential mode (where credential is authoritative); required in legacy shared-secret mode
@@ -163,12 +183,28 @@ const BotGatewayExecuteBodySchema = z.object({
   params: z
     .object({
       threadId: z.string().trim().min(1).optional(),
+      sourceThreadId: z.string().trim().min(1).optional(),
       folder: z.enum(['inbox', 'sent', 'drafts', 'archived', 'all']).optional(),
-      search: z.string().trim().optional(),
-      limit: z.number().int().min(1).max(50).optional(),
-      contactGroup: z.enum(['all', 'vendor', 'internal_bot', 'bot']).optional(),
+      search: z.string().trim().max(200).optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+      offset: z.number().int().min(0).optional(),
+      contactGroup: ContactGroupFilterSchema.optional(),
+      group: ContactGroupFilterSchema.optional(),
+      type: ContactGroupFilterSchema.optional(),
       inviteeEmail: z.string().trim().optional(),
       weekStart: z.string().trim().optional(),
+      // Thread organize params (V2.21)
+      unread: z.boolean().optional(),
+      archived: z.boolean().optional(),
+      starred: z.boolean().optional(),
+      pending: z.boolean().optional(),
+      addLabels: z.array(z.string()).optional(),
+      removeLabels: z.array(z.string()).optional(),
+      // Internal forward params (V2.21)
+      targetBotId: z.string().trim().min(1).optional(),
+      targetEmail: z.string().trim().min(1).optional(),
+      internalNote: z.string().optional(),
+      externalRecipients: z.array(z.string()).optional(),
       // Draft & Send params
       draftId: z.string().trim().min(1).optional(),
       to: RecipientListInputSchema.optional(),
@@ -184,27 +220,7 @@ const BotGatewayExecuteBodySchema = z.object({
 });
 
 function sanitizeUntrustedExternalText(raw: string, maxLen = 8000): string {
-  const stripped = raw
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-  return stripped.length > maxLen ? `${stripped.slice(0, maxLen)}…` : stripped;
-}
-
-function sanitizeOutgoingHtml(raw: string): string {
-  return raw
-    .replace(/<script[\s\S]*?<\/script>/gi, '')
-    .replace(/<iframe[\s\S]*?<\/iframe>/gi, '')
-    .replace(/<object[\s\S]*?<\/object>/gi, '')
-    .replace(/<(?:iframe|object|embed|applet|base|meta)\b[^>]*\/?>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/(?:javascript|vbscript)\s*:/gi, '')
-    .replace(/data\s*:\s*text\/html/gi, '')
-    .trim();
+  return extractPlainTextFromHtml(raw, maxLen);
 }
 
 function resolveReplyInReplyToHeader(thread: MailThread | null): string | undefined {
@@ -213,14 +229,105 @@ function resolveReplyInReplyToHeader(thread: MailThread | null): string | undefi
     const msg = thread.messages[i];
     if (!msg) continue;
     if (msg.rfcMessageId && msg.rfcMessageId.trim().length > 0) {
-      return msg.rfcMessageId.trim();
+      const safe = formatBracketedRfcMessageId(msg.rfcMessageId.trim());
+      if (safe) return safe;
     }
     if (msg.id.includes('@')) {
-      return msg.id.trim();
+      const safe = formatBracketedRfcMessageId(msg.id.trim());
+      if (safe) return safe;
     }
   }
   const match = thread.securityDetails?.atSendTime?.match(/Message-ID=(<[^>\s]+>)/i);
-  return match?.[1];
+  return match?.[1] ? (formatBracketedRfcMessageId(match[1]) ?? undefined) : undefined;
+}
+
+function resolveReplyReferencesHeader(
+  thread: MailThread | null,
+  inReplyTo?: string,
+): string[] {
+  const candidates: string[] = [];
+  if (thread) {
+    for (const msg of thread.messages) {
+      if (msg.rfcMessageId && msg.rfcMessageId.trim().length > 0) {
+        candidates.push(msg.rfcMessageId.trim());
+      } else if (msg.id.includes('@')) {
+        candidates.push(msg.id.trim());
+      }
+    }
+  }
+  if (inReplyTo) {
+    candidates.push(inReplyTo.trim());
+  }
+  return sanitizeReferencesHeaderList(candidates, {
+    maxCount: 20,
+    maxTotalChars: 4096,
+    bracketed: true,
+  });
+}
+
+function sanitizeThreadLabelName(raw: string): string {
+  return raw
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .trim()
+    .slice(0, MAX_SINGLE_LABEL_LENGTH);
+}
+
+function stripExternalLinksForInternalForward(text: string): string {
+  return sanitizeUntrustedExternalText(text, 2000)
+    .replace(/(?:https?|ftp|file):\/\/[^\s<>)"']+/gi, '[外链已剥离]')
+    .replace(/(?:mailto|javascript|data):[^\s<>)"']+/gi, '[外链已剥离]')
+    .replace(/(?<![a-zA-Z0-9:])\/\/[^\s<>)"']+/g, '[外链已剥离]');
+}
+
+function extractTemplatePlaceholders(subjectTemplate: string, bodyTemplate: string): string[] {
+  const combined = `${subjectTemplate}\n${bodyTemplate}`;
+  const seen = new Set<string>();
+  const placeholders: string[] = [];
+  const addMatch = (raw: string) => {
+    const cleaned = raw.trim();
+    if (!cleaned || seen.has(cleaned)) return;
+    seen.add(cleaned);
+    placeholders.push(cleaned);
+  };
+  for (const m of combined.matchAll(/\{\{\s*([^{}\s][^{}]{0,39})\s*\}\}/g)) {
+    if (m[1]) addMatch(m[1]);
+  }
+  for (const m of combined.matchAll(/(?<!\{)\{([a-zA-Z_][a-zA-Z0-9_.-]{0,39})\}(?!\})/g)) {
+    if (m[1]) addMatch(m[1]);
+  }
+  return placeholders;
+}
+
+function resolveMessageRecipients(
+  thread: MailThread,
+  msg: MailMessage,
+  botMailbox: string,
+): { to: string[]; cc: string[] } {
+  const explicitTo = Array.isArray(msg.to)
+    ? msg.to.map((e) => e.trim().toLowerCase()).filter(Boolean)
+    : [];
+  const explicitCc = Array.isArray(msg.cc)
+    ? msg.cc.map((e) => e.trim().toLowerCase()).filter(Boolean)
+    : [];
+  if (explicitTo.length > 0 || explicitCc.length > 0) {
+    return { to: explicitTo, cc: explicitCc };
+  }
+  const senderLower = msg.senderEmail.trim().toLowerCase();
+  const inferred = Array.from(
+    new Set(
+      thread.participants
+        .map((p) => p.trim().toLowerCase())
+        .filter((p) => p.length > 0 && p !== senderLower),
+    ),
+  );
+  if (inferred.length > 0) {
+    return { to: inferred, cc: [] };
+  }
+  const botLower = botMailbox.trim().toLowerCase();
+  return {
+    to: !msg.outgoing && botLower ? [botLower] : [],
+    cc: [],
+  };
 }
 
 function addDaysIsoUtc(isoDate: string, days: number): string {
@@ -501,6 +608,26 @@ export function isThreadOwnedByBot(thread: MailThread, bot: BotEntity): boolean 
   return false;
 }
 
+/**
+ * Single-Bot least-privilege draft ownership gate (strictly inside caller's triple scope).
+ * Prevents Bot A from reading, modifying, deleting, or sending human drafts or Bot B drafts.
+ */
+export function isDraftOwnedByBot(draftRecord: StoredDraftRecord, bot: BotEntity): boolean {
+  const { draft } = draftRecord;
+  // V2.21 P0-1: Because Bot drafts persist a real human FK in `compose_drafts.principal_id`,
+  // ownership MUST strictly verify `senderMode === 'bot'` and exact Bot ID match (never principalId alone).
+  if (draft.senderMode !== 'bot') {
+    return false;
+  }
+  if (draft.botId && draft.botId !== bot.record.id) {
+    return false;
+  }
+  if (draft.ownerBotId && draft.ownerBotId !== bot.record.id) {
+    return false;
+  }
+  return draft.botId === bot.record.id || draft.ownerBotId === bot.record.id;
+}
+
 function extractPerBotCredentialHeader(request: FastifyRequest): string | null {
   const explicitHeader = request.headers['x-bot-credential'];
   if (typeof explicitHeader === 'string' && explicitHeader.trim().length > 0) {
@@ -524,17 +651,36 @@ async function syncBotInboundMessagesBestEffort(
 ): Promise<void> {
   try {
     const inbound = await kernel.listInboundMessages(bot.record.mailbox);
-    for (const msg of inbound) {
+    const orderedInbound = [...inbound].sort((a, b) => {
+      const aMs = Date.parse(a.sentAtIso);
+      const bMs = Date.parse(b.sentAtIso);
+      const aSafe = Number.isFinite(aMs) ? aMs : 0;
+      const bSafe = Number.isFinite(bMs) ? bMs : 0;
+      return aSafe - bSafe;
+    });
+    for (const msg of orderedInbound) {
       if (await store.hasInboundMessageId(scope, msg.rfc822MessageId)) {
         continue;
       }
-      const authResult = parseTrustedInboundAuthResults(msg.rawHeaders, kernel.trustedAuthservId);
-      const verificationLevel = authResult.e1Eligible ? 'E1' : 'E0';
-      const verifyLabel = authResult.e1Eligible
-        ? '域认证通过 · 代表权未核实'
-        : '普通邮箱（未核验）';
+      // V2.21: Reuse exact same fail-closed same-enterprise internal E2 verification pipeline as mail.ts!
+      const verification = await evaluateInboundMessageVerification({
+        store,
+        scope,
+        recipientMailbox: bot.record.mailbox,
+        trustedAuthservId: kernel.trustedAuthservId,
+        msg,
+        externalCurrentStatus: '当前：由自建邮局内核入站受理落盘，经 BFF 同步归属当前 Bot。',
+      });
       const riskMatch = `${msg.subject}\n${msg.bodyText}`.match(BOT_HIGH_RISK_COMMITMENT_REGEX);
-      const cleanFromName = sanitizeSenderDisplayName(msg.fromName, msg.fromEmail);
+      const msgToList =
+        msg.toEmails && msg.toEmails.length > 0
+          ? [...msg.toEmails]
+          : [msg.toEmail || bot.record.mailbox];
+      const msgCcList = msg.ccEmails && msg.ccEmails.length > 0 ? [...msg.ccEmails] : [];
+      const participants = Array.from(
+        new Set([verification.normalizedFromEmail, bot.record.mailbox, ...msgToList, ...msgCcList]),
+      );
+
       const newThread: MailThread = {
         id: `m_bot_in_${crypto
           .createHash('sha256')
@@ -545,15 +691,15 @@ async function syncBotInboundMessagesBestEffort(
         unread: true,
         pending: true,
         starred: false,
-        labels: [{ id: 'tag-inbound', name: '外部来信', color: '#0f766e' }],
-        fromName: cleanFromName,
-        fromEmail: msg.fromEmail,
-        participants: [msg.fromEmail, bot.record.mailbox],
+        labels: verification.threadLabels,
+        fromName: verification.resolvedFromName,
+        fromEmail: verification.normalizedFromEmail,
+        participants,
         timeLabel: msg.sentAtIso.slice(11, 16),
         subject: msg.subject,
         snippet: msg.bodyText.slice(0, 64),
-        verificationLevel,
-        verifyLabel,
+        verificationLevel: verification.verificationLevel,
+        verifyLabel: verification.verifyLabel,
         botHandling: true,
         botId: bot.record.id,
         botName: bot.record.name,
@@ -575,8 +721,14 @@ async function syncBotInboundMessagesBestEffort(
           {
             id: msg.id,
             outgoing: false,
-            senderDisplay: cleanFromName,
-            senderEmail: msg.fromEmail,
+            senderDisplay: verification.resolvedFromName,
+            senderEmail: verification.normalizedFromEmail,
+            senderBotId:
+              verification.internalSender?.kind === 'bot'
+                ? verification.internalSender.bot.record.id
+                : undefined,
+            to: msgToList,
+            ...(msgCcList.length > 0 ? { cc: msgCcList } : {}),
             rfcMessageId: msg.rfc822MessageId,
             timeLabel: msg.sentAtIso.slice(11, 16),
             sentAtIso: msg.sentAtIso,
@@ -584,18 +736,7 @@ async function syncBotInboundMessagesBestEffort(
             attachments: msg.attachments,
           },
         ],
-        securityDetails: {
-          atSendTime: `收信时：${authResult.summary}`,
-          currentStatus: '当前：由自建邮局内核入站受理落盘，经 BFF 同步归属当前 Bot。',
-          coverageGap: '覆盖缺口：对方内部转发、电话及微信沟通未收录。',
-          inboundDomainCheck: {
-            level: verificationLevel,
-            spf: authResult.spf,
-            dkim: authResult.dkim,
-            dmarc: authResult.dmarc,
-            summary: authResult.summary,
-          },
-        },
+        securityDetails: verification.securityDetails,
       };
       await store.saveMailThread(scope, newThread);
       await store.markInboundMessageSynced(scope, msg.rfc822MessageId);
@@ -639,6 +780,18 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
   const checkBotAttachmentRateLimit = createAttachmentDownloadRateLimiter(
     attachmentDownloadRateLimitPerMin,
   );
+  // V2.21 P1-4: Atomic in-process concurrency guard for `send_email(draftId)` to prevent double-send
+  const inFlightDraftSends = new Set<string>();
+
+  const resolveBotDraftPrincipalId = async (
+    scope: IsolationScope,
+    botEntity: BotEntity,
+    preferredPrincipalId?: string,
+  ): Promise<string | null> => {
+    const recWithOwner = botEntity.record as BotEntity['record'] & { ownerPrincipalId?: string };
+    const preferred = recWithOwner.ownerPrincipalId?.trim() || preferredPrincipalId?.trim();
+    return store.findActiveDraftOwnerPrincipalId(scope.tenantId, scope.legalEntityId, preferred);
+  };
 
   // Internal Bot Zero-Direct-Credential Action Gateway:
   // Supports BOTH:
@@ -654,6 +807,7 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
     let entity: BotEntity;
     let parsed: z.SafeParseReturnType<unknown, z.infer<typeof BotGatewayExecuteBodySchema>>;
     let authMode: 'per_bot_credential' | 'shared_secret';
+    let credentialIssuedBy: string | undefined;
 
     if (perBotRawCredential !== null) {
       authMode = 'per_bot_credential';
@@ -746,6 +900,7 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
       await store
         .touchBotGatewayCredentialLastUsed(cred.credentialId, new Date().toISOString())
         .catch(() => {});
+      credentialIssuedBy = cred.issuedBy;
     } else {
       authMode = 'shared_secret';
       if (!configuredBotGatewaySecret) {
@@ -848,44 +1003,75 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
       });
     }
 
-    // 2. list_threads (with folder='inbox'|'sent'|'drafts'|'archived'|'all', search, limit<=50)
+    // 2. list_threads (with folder='inbox'|'sent'|'drafts'|'archived'|'all', search across bodyText & attachment filenames, offset/limit<=50)
     if (action === 'list_threads') {
+      if (params?.limit !== undefined && params.limit > 50) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          message: 'list_threads 的 limit 参数不得超过 50',
+        });
+      }
       await syncBotInboundMessagesBestEffort(store, kernel, botScope, entity);
 
       const allThreads = await store.listMailThreads(botScope);
       const searchLower = params?.search?.toLowerCase();
       const limit = params?.limit ?? 20;
+      const offset = params?.offset ?? 0;
       const requestedFolder = params?.folder;
 
-      const filteredThreads = allThreads
+      const matchedThreads = allThreads
         .filter((t) => isThreadOwnedByBot(t, entity))
         .filter((t) =>
           !requestedFolder || requestedFolder === 'all' ? true : t.folder === requestedFolder,
         )
         .filter((t) => {
           if (!searchLower) return true;
-          return (
+          if (
             t.subject.toLowerCase().includes(searchLower) ||
             t.fromName.toLowerCase().includes(searchLower) ||
             t.fromEmail.toLowerCase().includes(searchLower) ||
-            t.snippet.toLowerCase().includes(searchLower)
+            t.snippet.toLowerCase().includes(searchLower) ||
+            t.participants.some((p) => p.toLowerCase().includes(searchLower)) ||
+            t.labels.some((l) => l.name.toLowerCase().includes(searchLower))
+          ) {
+            return true;
+          }
+          return t.messages.some(
+            (m) =>
+              m.bodyText.toLowerCase().includes(searchLower) ||
+              m.senderDisplay.toLowerCase().includes(searchLower) ||
+              m.senderEmail.toLowerCase().includes(searchLower) ||
+              m.attachments.some((att) => att.name.toLowerCase().includes(searchLower)),
           );
-        })
-        .slice(0, limit);
+        });
 
-      const botDrafts = (await store.listDrafts(botScope))
-        .filter((d) => d.botId === entity.record.id)
-        .filter((d) => {
+      const matchedDraftRecords = (await store.listDraftRecords(botScope))
+        .filter((rec) => isDraftOwnedByBot(rec, entity))
+        .filter((rec) => {
           if (!searchLower) return true;
+          const d = rec.draft;
           return (
             d.subject.toLowerCase().includes(searchLower) ||
             d.to.toLowerCase().includes(searchLower) ||
+            (d.cc ?? '').toLowerCase().includes(searchLower) ||
             d.body.toLowerCase().includes(searchLower)
           );
-        })
-        .slice(0, limit);
+        });
 
-      const threadItems = filteredThreads.map((t) => {
+      const pagedThreads = matchedThreads.slice(offset, offset + limit);
+      const pagedDrafts =
+        requestedFolder === 'drafts'
+          ? matchedDraftRecords
+              .slice(
+                Math.max(0, offset - matchedThreads.length),
+                Math.max(0, offset - matchedThreads.length) + Math.max(0, limit - pagedThreads.length),
+              )
+              .map((rec) => rec.draft)
+          : offset === 0
+            ? matchedDraftRecords.slice(0, limit).map((rec) => rec.draft)
+            : [];
+
+      const threadItems = pagedThreads.map((t) => {
         const threadAttachments = t.messages.flatMap((m) =>
           m.attachments.map((att) => ({
             threadId: t.id,
@@ -902,13 +1088,17 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           threadId: t.id,
           folder: t.folder,
           unread: t.unread,
+          archived: t.folder === 'archived',
+          starred: t.starred,
           pending: t.pending,
+          labels: t.labels,
           fromName: sanitizeUntrustedExternalText(t.fromName, 200),
           fromEmail: t.fromEmail,
           subject: sanitizeUntrustedExternalText(t.subject, 500),
           snippet: sanitizeUntrustedExternalText(t.snippet, 1000),
           timeLabel: t.timeLabel,
           verificationLevel: t.verificationLevel,
+          verifyLabel: t.verifyLabel,
           botId: t.botId,
           messageCount: t.messages.length,
           latestMessageId: t.messages[t.messages.length - 1]?.id ?? null,
@@ -919,17 +1109,30 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         };
       });
 
-      // If caller specifically queries folder='drafts', also surface Bot-owned ComposeDrafts cleanly
-      const draftItems = botDrafts.map((d) => ({
+      const draftItems = pagedDrafts.map((d) => ({
         draftId: d.id,
         threadId: d.threadId ?? null,
         to: d.to,
         cc: d.cc ?? '',
         subject: sanitizeUntrustedExternalText(d.subject, 500),
         snippet: sanitizeUntrustedExternalText(d.body, 300),
+        hasBodyHtml: Boolean(d.bodyHtml && d.bodyHtml.length > 0),
+        approvedByHuman: Boolean(d.approvedByHuman),
+        highRiskStatus: d.highRiskStatus ?? 'none',
         updatedAt: d.updatedAt,
         botId: d.botId,
       }));
+
+      const total =
+        requestedFolder === 'drafts'
+          ? matchedThreads.length + matchedDraftRecords.length
+          : matchedThreads.length;
+      const count =
+        requestedFolder === 'drafts'
+          ? threadItems.length + draftItems.length
+          : threadItems.length;
+      const hasMore = offset + count < total;
+      const nextOffset = hasMore ? offset + count : null;
 
       return reply.code(200).send({
         allowed: true,
@@ -942,16 +1145,21 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         untrustedExternalContent: true,
         result: {
           untrustedExternalContent: true,
-          count: requestedFolder === 'drafts' ? threadItems.length + draftItems.length : threadItems.length,
+          count,
+          total,
+          offset,
+          limit,
+          hasMore,
+          nextOffset,
           threads: threadItems,
           ...(requestedFolder === 'drafts' || requestedFolder === 'all'
-            ? { drafts: draftItems }
+            ? { drafts: draftItems, draftsTotal: matchedDraftRecords.length }
             : {}),
         },
       });
     }
 
-    // 3. read_thread / read_thread_sanitized (strict ownership gate + prompt-injection metadata)
+    // 3. read_thread / read_thread_sanitized (strict ownership gate + Reply-All to/cc + prompt-injection metadata)
     if (action === 'read_thread' || action === 'read_thread_sanitized') {
       const threadId = params?.threadId;
       if (!threadId) {
@@ -974,6 +1182,12 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           message: '单 Bot 最小权限拦截：该会话不属于当前 Bot，禁止越权读取人类私人会话或其他 Bot 会话',
         });
       }
+      const isInternalThread =
+        Boolean(thread.internalForwardMeta?.isInternalOnly) ||
+        thread.labels.some((l) => l.id === 'tag-internal' || l.id === 'tag-internal-bot') ||
+        thread.verifyLabel === '本企业成员' ||
+        thread.verifyLabel === '本企业内部 Bot';
+
       return reply.code(200).send({
         allowed: true,
         action,
@@ -990,38 +1204,198 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           thread: {
             threadId: thread.id,
             folder: thread.folder,
+            unread: thread.unread,
+            archived: thread.folder === 'archived',
+            starred: thread.starred,
+            pending: thread.pending,
+            labels: thread.labels,
             fromName: sanitizeUntrustedExternalText(thread.fromName, 200),
             fromEmail: thread.fromEmail,
             participants: [...thread.participants],
             subject: sanitizeUntrustedExternalText(thread.subject, 500),
             verificationLevel: thread.verificationLevel,
-            messages: thread.messages.map((m) => ({
-              id: m.id,
-              messageId: m.id,
-              threadId: thread.id,
-              outgoing: m.outgoing,
-              senderDisplay: sanitizeUntrustedExternalText(m.senderDisplay, 200),
-              senderEmail: m.senderEmail,
-              sentAtIso: m.sentAtIso,
-              bodyText: sanitizeUntrustedExternalText(m.bodyText),
-              attachments: m.attachments.map((att) => ({
-                id: att.id,
-                attachmentId: att.id,
-                name: sanitizeUntrustedExternalText(att.name, 255),
-                filename: sanitizeUntrustedExternalText(att.name, 255),
-                contentType: att.contentType,
-                sizeLabel: att.sizeLabel,
-                sizeBytes: typeof att.sizeBytes === 'number' ? att.sizeBytes : null,
-                downloadable: isAttachmentDownloadable(att),
-              })),
-              untrustedExternalContent: !m.outgoing,
-            })),
+            verifyLabel: thread.verifyLabel,
+            isInternal: isInternalThread,
+            ...(thread.internalForwardMeta ? { internalForwardMeta: thread.internalForwardMeta } : {}),
+            messages: thread.messages.map((m) => {
+              const recipients = resolveMessageRecipients(thread, m, entity.record.mailbox);
+              return {
+                id: m.id,
+                messageId: m.id,
+                threadId: thread.id,
+                outgoing: m.outgoing,
+                senderDisplay: sanitizeUntrustedExternalText(m.senderDisplay, 200),
+                senderEmail: m.senderEmail,
+                to: recipients.to,
+                cc: recipients.cc,
+                sentAtIso: m.sentAtIso,
+                bodyText: sanitizeUntrustedExternalText(m.bodyText),
+                attachments: m.attachments.map((att) => ({
+                  id: att.id,
+                  attachmentId: att.id,
+                  name: sanitizeUntrustedExternalText(att.name, 255),
+                  filename: sanitizeUntrustedExternalText(att.name, 255),
+                  contentType: att.contentType,
+                  sizeLabel: att.sizeLabel,
+                  sizeBytes: typeof att.sizeBytes === 'number' ? att.sizeBytes : null,
+                  downloadable: isAttachmentDownloadable(att),
+                })),
+                untrustedExternalContent: !m.outgoing,
+              };
+            }),
           },
         },
       });
     }
 
-    // 4. create_draft (strict single-Bot ownership on replyToThreadId & existing draftId)
+    // 3b. update_thread (V2.21: mark unread/archived/starred/pending & add/remove labels with strict ownership gate)
+    if (action === 'update_thread') {
+      const threadId = params?.threadId;
+      if (!threadId) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          message: 'update_thread 动作必须提供 params.threadId',
+        });
+      }
+
+      const rawAddLabels = params?.addLabels ?? [];
+      const rawRemoveLabels = params?.removeLabels ?? [];
+      if (rawAddLabels.length > MAX_THREAD_LABELS_PER_MUTATION) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          message: `单次最多允许新增 ${MAX_THREAD_LABELS_PER_MUTATION} 个标签`,
+        });
+      }
+      if (rawRemoveLabels.length > MAX_THREAD_LABELS_PER_MUTATION) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          message: `单次最多允许移除 ${MAX_THREAD_LABELS_PER_MUTATION} 个标签`,
+        });
+      }
+
+      const cleanedAddLabels = Array.from(
+        new Set(rawAddLabels.map(sanitizeThreadLabelName).filter(Boolean)),
+      );
+      const cleanedRemoveLabels = Array.from(
+        new Set(rawRemoveLabels.map(sanitizeThreadLabelName).filter(Boolean)),
+      );
+
+      const hasMutation =
+        typeof params?.unread === 'boolean' ||
+        typeof params?.archived === 'boolean' ||
+        typeof params?.starred === 'boolean' ||
+        typeof params?.pending === 'boolean' ||
+        cleanedAddLabels.length > 0 ||
+        cleanedRemoveLabels.length > 0;
+      if (!hasMutation) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          message:
+            'update_thread 至少须提供一个有效更新字段（unread / archived / starred / pending / addLabels / removeLabels）',
+        });
+      }
+
+      const thread = await store.getMailThread(botScope, threadId);
+      if (!thread) {
+        return reply.code(404).send({
+          code: 'HTTP_ERROR',
+          blockedBy: 'thread_not_found',
+          message: '未在当前 Bot 三元隔离作用域内找到指定邮件会话',
+        });
+      }
+      if (!isThreadOwnedByBot(thread, entity)) {
+        return reply.code(403).send({
+          code: '403_FORBIDDEN',
+          blockedBy: 'bot_thread_ownership_mismatch',
+          message: '单 Bot 最小权限拦截：该会话不属于当前 Bot，禁止越权修改他人会话状态或标签',
+        });
+      }
+
+      if (typeof params?.unread === 'boolean') {
+        thread.unread = params.unread;
+      }
+      if (typeof params?.starred === 'boolean') {
+        thread.starred = params.starred;
+      }
+      if (typeof params?.pending === 'boolean') {
+        thread.pending = params.pending;
+      }
+      if (typeof params?.archived === 'boolean') {
+        if (params.archived) {
+          thread.folder = 'archived';
+        } else if (thread.folder === 'archived') {
+          thread.folder = 'inbox';
+        }
+      }
+
+      const addedLabels: string[] = [];
+      for (const labelName of cleanedAddLabels) {
+        const lower = labelName.toLowerCase();
+        const exists = thread.labels.some(
+          (l) => l.name.trim().toLowerCase() === lower || l.id.trim().toLowerCase() === lower,
+        );
+        if (!exists) {
+          const labelId = labelName.startsWith('tag-')
+            ? labelName.replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 48)
+            : `tag-bot-${crypto.createHash('sha256').update(lower).digest('hex').slice(0, 8)}`;
+          thread.labels.push({ id: labelId, name: labelName, color: '#0f766e' });
+          addedLabels.push(labelName);
+        }
+      }
+
+      const removedLabels: string[] = [];
+      if (cleanedRemoveLabels.length > 0) {
+        const removeSet = new Set(cleanedRemoveLabels.map((l) => l.toLowerCase()));
+        thread.labels = thread.labels.filter((l) => {
+          const shouldRemove =
+            removeSet.has(l.name.trim().toLowerCase()) || removeSet.has(l.id.trim().toLowerCase());
+          if (shouldRemove) removedLabels.push(l.name);
+          return !shouldRemove;
+        });
+      }
+
+      const savedThread = await store.saveMailThread(botScope, thread);
+      await store.appendAuditEvent({
+        scope: botScope,
+        actorPrincipalId: `bot:${entity.record.id}`,
+        eventType: 'bot_gateway.update_thread',
+        resourceType: 'mail_thread',
+        resourceId: savedThread.id,
+        payload: {
+          botId: entity.record.id,
+          mailbox: entity.record.mailbox,
+          unread: params?.unread,
+          archived: params?.archived,
+          starred: params?.starred,
+          pending: params?.pending,
+          addedLabels,
+          removedLabels,
+          resultingFolder: savedThread.folder,
+        },
+      });
+
+      return reply.code(200).send({
+        allowed: true,
+        action,
+        authMode,
+        botId: entity.record.id,
+        fencingEpoch: entity.fencingEpoch,
+        proxiedViaBff: true,
+        directCredentialsExposed: false,
+        result: {
+          threadId: savedThread.id,
+          folder: savedThread.folder,
+          unread: savedThread.unread,
+          archived: savedThread.folder === 'archived',
+          starred: savedThread.starred,
+          pending: savedThread.pending,
+          labels: savedThread.labels,
+          updatedAt: savedThread.updatedAt ?? new Date().toISOString(),
+        },
+      });
+    }
+
+    // 4. create_draft (strict single-Bot ownership on replyToThreadId & existing draftId + preserves sanitized bodyHtml)
     if (action === 'create_draft') {
       const toParsed = normalizeEmailList(params?.to);
       const ccParsed = normalizeEmailList(params?.cc);
@@ -1038,8 +1412,16 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         });
       }
 
+      if (params?.bodyHtml && params.bodyHtml.length > MAX_BODY_HTML_LENGTH) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          message: `邮件 HTML 正文长度不得超过 ${MAX_BODY_HTML_LENGTH} 字符`,
+        });
+      }
+
       let subject = (params?.subject ?? '').trim();
       let bodyText = params?.bodyText ?? '';
+      let bodyHtml = params?.bodyHtml ? sanitizeOutgoingHtml(params.bodyHtml) : undefined;
 
       if (params?.templateId) {
         const template = await store.getMailTemplate(botScope, params.templateId);
@@ -1051,13 +1433,17 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         }
         if (!subject) subject = template.subjectTemplate.trim();
         if (!bodyText.trim()) bodyText = template.bodyTemplate;
+        if (!bodyHtml && template.visualDesign) {
+          bodyHtml = compileVisualMailTemplateToHtml(template.visualDesign);
+        }
       }
 
-      // P2-2: Validate subject/body length & CRLF AFTER template backfill
-      if (subject.length > MAX_SUBJECT_LENGTH || /[\r\n]/.test(subject)) {
+      // P2-2 + V2.21 P0-2: Validate subject/body length & ALL ASCII control chars (incl. CR/LF/NUL) AFTER template backfill
+      if (!isValidMailSubject(subject, MAX_SUBJECT_LENGTH)) {
         return reply.code(400).send({
           code: 'HTTP_ERROR',
-          message: `邮件主题长度不得超过 ${MAX_SUBJECT_LENGTH} 字符且严禁包含换行符`,
+          blockedBy: 'invalid_subject_header',
+          message: `邮件主题长度不得超过 ${MAX_SUBJECT_LENGTH} 字符且严禁包含换行符或控制字符`,
         });
       }
       if (bodyText.length > MAX_BODY_TEXT_LENGTH) {
@@ -1066,7 +1452,7 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           message: `邮件正文长度不得超过 ${MAX_BODY_TEXT_LENGTH} 字符`,
         });
       }
-      if (params?.bodyHtml && params.bodyHtml.length > MAX_BODY_HTML_LENGTH) {
+      if (bodyHtml && bodyHtml.length > MAX_BODY_HTML_LENGTH) {
         return reply.code(400).send({
           code: 'HTTP_ERROR',
           message: `邮件 HTML 正文长度不得超过 ${MAX_BODY_HTML_LENGTH} 字符`,
@@ -1093,9 +1479,8 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
 
       let resolvedDraftId = `draft_bot_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
       if (params?.draftId) {
-        const existingDrafts = await store.listDrafts(botScope);
-        const existing = existingDrafts.find((d) => d.id === params.draftId);
-        if (existing && existing.botId !== entity.record.id) {
+        const existingRecord = await store.getDraftRecord(botScope, params.draftId);
+        if (existingRecord && !isDraftOwnedByBot(existingRecord, entity)) {
           return reply.code(403).send({
             code: '403_FORBIDDEN',
             blockedBy: 'bot_draft_ownership_mismatch',
@@ -1105,6 +1490,19 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         resolvedDraftId = params.draftId;
       }
 
+      const ownerPrincipalId = await resolveBotDraftPrincipalId(
+        botScope,
+        entity,
+        credentialIssuedBy,
+      );
+      if (!ownerPrincipalId) {
+        return reply.code(409).send({
+          code: 'HTTP_ERROR',
+          blockedBy: 'draft_owner_principal_unavailable',
+          message: '当前租户/法人作用域内缺少有效活跃主体 principal_id，已 fail-closed 拦截草稿落盘',
+        });
+      }
+
       const nowIso = new Date().toISOString();
       const draftRecord: ComposeDraft = {
         id: resolvedDraftId,
@@ -1112,17 +1510,33 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         threadId: replyThread?.id,
         senderMode: 'bot',
         botId: entity.record.id,
+        ownerBotId: entity.record.id,
         to: toParsed.emails.join(', '),
         cc: ccParsed.emails.length > 0 ? ccParsed.emails.join(', ') : undefined,
         subject,
         body: bodyText,
+        ...(bodyHtml ? { bodyHtml } : {}),
         attachments: [],
         botOriginated: true,
         approvedByHuman: false,
+        highRiskStatus: 'none',
         updatedAt: nowIso,
       };
 
-      const savedDraft = await store.saveDraft(botScope, draftRecord, `bot:${entity.record.id}`);
+      let savedDraft: ComposeDraft;
+      try {
+        savedDraft = await store.saveDraft(botScope, draftRecord, ownerPrincipalId);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '草稿保存失败';
+        if (msg.includes('无权跨租户')) {
+          return reply.code(403).send({
+            code: '403_FORBIDDEN',
+            blockedBy: 'bot_draft_ownership_mismatch',
+            message: '单 Bot 最小权限拦截：指定 draftId 属于其他隔离作用域，禁止越权覆盖',
+          });
+        }
+        throw err;
+      }
       await store.appendAuditEvent({
         scope: botScope,
         actorPrincipalId: `bot:${entity.record.id}`,
@@ -1134,6 +1548,7 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           mailbox: entity.record.mailbox,
           toCount: toParsed.emails.length,
           ccCount: ccParsed.emails.length,
+          hasBodyHtml: Boolean(savedDraft.bodyHtml),
           replyToThreadId: replyThread?.id ?? null,
           templateId: params?.templateId ?? null,
         },
@@ -1154,15 +1569,184 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           to: toParsed.emails,
           cc: ccParsed.emails,
           subject: savedDraft.subject,
+          bodyHtml: savedDraft.bodyHtml ?? null,
+          hasBodyHtml: Boolean(savedDraft.bodyHtml),
           updatedAt: savedDraft.updatedAt,
         },
       });
     }
 
-    // 5. send_email / reply_thread / send_reply (real kernelAdapter.submitEmail + fail-closed risk guardrail)
+    // 4b. read_draft (V2.21: read full Bot-owned draft including bodyHtml & risk/approval status)
+    if (action === 'read_draft') {
+      const draftId = params?.draftId;
+      if (!draftId) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          message: 'read_draft 动作必须提供 params.draftId',
+        });
+      }
+      const existingRecord = await store.getDraftRecord(botScope, draftId);
+      if (!existingRecord) {
+        return reply.code(404).send({
+          code: 'HTTP_ERROR',
+          blockedBy: 'draft_not_found',
+          message: '未在当前 Bot 三元隔离作用域内找到指定草稿',
+        });
+      }
+      if (!isDraftOwnedByBot(existingRecord, entity)) {
+        return reply.code(403).send({
+          code: '403_FORBIDDEN',
+          blockedBy: 'bot_draft_ownership_mismatch',
+          message: '单 Bot 最小权限拦截：该草稿不属于当前 Bot，禁止越权读取人类草稿或其他 Bot 草稿',
+        });
+      }
+
+      const d = existingRecord.draft;
+      let highRiskStatus: 'none' | 'blocked_for_review' = d.highRiskStatus ?? 'none';
+      let pauseReason: string | null = d.pauseReason ?? null;
+      let triggeredPhrase: string | null = d.triggeredPhrase ?? null;
+
+      if (d.threadId) {
+        const linkedThread = await store.getMailThread(botScope, d.threadId);
+        if (
+          linkedThread?.highRiskPause &&
+          (!linkedThread.highRiskPause.managerApproved || !linkedThread.highRiskPause.legalApproved)
+        ) {
+          highRiskStatus = 'blocked_for_review';
+          if (!pauseReason) pauseReason = linkedThread.highRiskPause.friendlyNotice;
+          if (!triggeredPhrase) triggeredPhrase = linkedThread.highRiskPause.triggeredPhrase;
+        }
+      }
+
+      return reply.code(200).send({
+        allowed: true,
+        action,
+        authMode,
+        botId: entity.record.id,
+        fencingEpoch: entity.fencingEpoch,
+        proxiedViaBff: true,
+        directCredentialsExposed: false,
+        result: {
+          draftId: d.id,
+          mode: d.mode,
+          from: entity.record.mailbox,
+          to: normalizeEmailList(d.to).emails,
+          cc: normalizeEmailList(d.cc).emails,
+          subject: d.subject,
+          bodyText: d.body,
+          bodyHtml: d.bodyHtml ?? null,
+          replyToThreadId: d.threadId ?? null,
+          approvedByHuman: Boolean(d.approvedByHuman),
+          botOriginated: Boolean(d.botOriginated),
+          highRiskStatus,
+          pauseReason,
+          triggeredPhrase,
+          updatedAt: d.updatedAt,
+        },
+      });
+    }
+
+    // 4c. delete_draft (V2.21: delete Bot-owned draft with strict ownership check & audit)
+    if (action === 'delete_draft') {
+      const draftId = params?.draftId;
+      if (!draftId) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          message: 'delete_draft 动作必须提供 params.draftId',
+        });
+      }
+      const existingRecord = await store.getDraftRecord(botScope, draftId);
+      if (!existingRecord) {
+        return reply.code(404).send({
+          code: 'HTTP_ERROR',
+          blockedBy: 'draft_not_found',
+          message: '未在当前 Bot 三元隔离作用域内找到指定草稿',
+        });
+      }
+      if (!isDraftOwnedByBot(existingRecord, entity)) {
+        return reply.code(403).send({
+          code: '403_FORBIDDEN',
+          blockedBy: 'bot_draft_ownership_mismatch',
+          message: '单 Bot 最小权限拦截：该草稿不属于当前 Bot，禁止越权删除他人草稿',
+        });
+      }
+
+      await store.deleteDraft(botScope, draftId);
+      await store.appendAuditEvent({
+        scope: botScope,
+        actorPrincipalId: `bot:${entity.record.id}`,
+        eventType: 'bot_gateway.delete_draft',
+        resourceType: 'compose_draft',
+        resourceId: draftId,
+        payload: {
+          botId: entity.record.id,
+          mailbox: entity.record.mailbox,
+          subject: existingRecord.draft.subject,
+          replyToThreadId: existingRecord.draft.threadId ?? null,
+        },
+      });
+
+      return reply.code(200).send({
+        allowed: true,
+        action,
+        authMode,
+        botId: entity.record.id,
+        fencingEpoch: entity.fencingEpoch,
+        proxiedViaBff: true,
+        directCredentialsExposed: false,
+        result: {
+          draftId,
+          deleted: true,
+        },
+      });
+    }
+
+    // 5. send_email / reply_thread / send_reply (real kernelAdapter.submitEmail + draftId atomic lock & strict backfill + fail-closed risk guardrail)
     if (action === 'send_email' || action === 'reply_thread' || action === 'send_reply') {
-      const toParsed = normalizeEmailList(params?.to);
-      const ccParsed = normalizeEmailList(params?.cc);
+      // V2.21 P1-4: Acquire atomic in-process draft send lock synchronously BEFORE first await
+      const draftSendLockKey = params?.draftId
+        ? `${botScope.tenantId}::${botScope.legalEntityId}::${botScope.projectId}::${params.draftId}`
+        : null;
+      if (draftSendLockKey) {
+        if (inFlightDraftSends.has(draftSendLockKey)) {
+          return reply.code(409).send({
+            code: 'HTTP_ERROR',
+            blockedBy: 'draft_send_in_progress',
+            message: '该草稿正在并发发送中，已 fail-closed 拦截重复提交以防双发',
+          });
+        }
+        inFlightDraftSends.add(draftSendLockKey);
+      }
+
+      try {
+      // V2.21 P1-4: Whenever draftId is explicitly provided, fail-closed 404 if missing or 403 if not owned (NEVER silently send!)
+      let sourceDraft: ComposeDraft | null = null;
+      if (params?.draftId) {
+        const existingRecord = await store.getDraftRecord(botScope, params.draftId);
+        if (!existingRecord) {
+          return reply.code(404).send({
+            code: 'HTTP_ERROR',
+            blockedBy: 'draft_not_found',
+            message: '未在当前 Bot 三元隔离作用域内找到指定草稿，已 fail-closed 拦截发信',
+          });
+        }
+        if (!isDraftOwnedByBot(existingRecord, entity)) {
+          return reply.code(403).send({
+            code: '403_FORBIDDEN',
+            blockedBy: 'bot_draft_ownership_mismatch',
+            message: '单 Bot 最小权限拦截：指定 draftId 不属于当前 Bot',
+          });
+        }
+        sourceDraft = existingRecord.draft;
+      }
+
+      const effectiveToInput = params?.to !== undefined ? params.to : sourceDraft?.to;
+      const effectiveCcInput = params?.cc !== undefined ? params.cc : sourceDraft?.cc;
+      const effectiveReplyToThreadId =
+        params?.replyToThreadId !== undefined ? params.replyToThreadId : sourceDraft?.threadId;
+
+      const toParsed = normalizeEmailList(effectiveToInput);
+      const ccParsed = normalizeEmailList(effectiveCcInput);
       if (toParsed.invalid.length > 0 || ccParsed.invalid.length > 0) {
         return reply.code(400).send({
           code: 'HTTP_ERROR',
@@ -1182,9 +1766,22 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         });
       }
 
-      let subject = (params?.subject ?? '').trim();
-      let bodyText = (params?.bodyText ?? '').trim();
-      let bodyHtml = params?.bodyHtml ? sanitizeOutgoingHtml(params.bodyHtml) : undefined;
+      const rawBodyHtmlInput =
+        params?.bodyHtml !== undefined ? params.bodyHtml : sourceDraft?.bodyHtml;
+      if (rawBodyHtmlInput && rawBodyHtmlInput.length > MAX_BODY_HTML_LENGTH) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          message: `邮件 HTML 正文长度不得超过 ${MAX_BODY_HTML_LENGTH} 字符`,
+        });
+      }
+
+      let subject = (
+        params?.subject !== undefined ? params.subject : (sourceDraft?.subject ?? '')
+      ).trim();
+      let bodyText = (
+        params?.bodyText !== undefined ? params.bodyText : (sourceDraft?.body ?? '')
+      ).trim();
+      let bodyHtml = rawBodyHtmlInput ? sanitizeOutgoingHtml(rawBodyHtmlInput) : undefined;
 
       if (params?.templateId) {
         const template = await store.getMailTemplate(botScope, params.templateId);
@@ -1207,10 +1804,11 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           message: '邮件主题（params.subject）不可为空',
         });
       }
-      if (subject.length > MAX_SUBJECT_LENGTH || /[\r\n]/.test(subject)) {
+      if (!isValidMailSubject(subject, MAX_SUBJECT_LENGTH)) {
         return reply.code(400).send({
           code: 'HTTP_ERROR',
-          message: `邮件主题长度不得超过 ${MAX_SUBJECT_LENGTH} 字符且严禁包含换行符`,
+          blockedBy: 'invalid_subject_header',
+          message: `邮件主题长度不得超过 ${MAX_SUBJECT_LENGTH} 字符且严禁包含换行符或控制字符`,
         });
       }
       if (!bodyText) {
@@ -1242,13 +1840,6 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         });
       }
       const { attachments: validatedAttachments, attachmentBlobs } = validatedAtts;
-      const publicAttachmentsSummary = validatedAttachments.map((att) => ({
-        id: att.id,
-        name: att.name,
-        contentType: att.contentType,
-        sizeBytes: att.sizeBytes ?? 0,
-        sha256: att.sha256,
-      }));
       const auditAttachmentsSummary = validatedAttachments.map((att) => ({
         id: att.id,
         name: att.name,
@@ -1260,8 +1851,8 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
 
       // Verify replyToThreadId ownership & freeze status
       let replyThread: MailThread | null = null;
-      if (params?.replyToThreadId) {
-        replyThread = await store.getMailThread(botScope, params.replyToThreadId);
+      if (effectiveReplyToThreadId) {
+        replyThread = await store.getMailThread(botScope, effectiveReplyToThreadId);
         if (!replyThread) {
           return reply.code(404).send({
             code: 'HTTP_ERROR',
@@ -1277,19 +1868,6 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         }
       }
 
-      // Verify draftId ownership if provided
-      if (params?.draftId) {
-        const existingDrafts = await store.listDrafts(botScope);
-        const existingDraft = existingDrafts.find((d) => d.id === params.draftId);
-        if (existingDraft && existingDraft.botId !== entity.record.id) {
-          return reply.code(403).send({
-            code: '403_FORBIDDEN',
-            blockedBy: 'bot_draft_ownership_mismatch',
-            message: '单 Bot 最小权限拦截：指定 draftId 不属于当前 Bot',
-          });
-        }
-      }
-
       // Fail-closed restart auto-send lock: when BFF_AUTO_SEND_LOCKED_ON_BOOT=true,
       // block autonomous Bot external sends, persist draft for human review, and return HTTP 423.
       if (security.autoSendLockedOnBoot) {
@@ -1300,6 +1878,9 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         const baseReason =
           '系统启动自动发信锁（BFF_AUTO_SEND_LOCKED_ON_BOOT=true）已生效，Bot 自主外发已被 fail-closed 拦截并保存为草稿；请完成对账并由业务与运维双签后解锁自动发信，或由人类负责人在 TorchLink 复核发送';
         const reason = attachmentsNotice ? `${baseReason}。${attachmentsNotice}` : baseReason;
+        const ownerPrincipalId =
+          (await resolveBotDraftPrincipalId(botScope, entity, credentialIssuedBy)) ??
+          `bot:${entity.record.id}`;
         const draftId =
           params?.draftId ?? `draft_bootlock_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
         const nowIso = new Date().toISOString();
@@ -1311,16 +1892,18 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
             threadId: replyThread?.id,
             senderMode: 'bot',
             botId: entity.record.id,
+            ownerBotId: entity.record.id,
             to: toParsed.emails.join(', '),
             cc: ccParsed.emails.length > 0 ? ccParsed.emails.join(', ') : undefined,
             subject,
             body: bodyText,
+            ...(bodyHtml ? { bodyHtml } : {}),
             attachments: [],
             botOriginated: true,
             approvedByHuman: false,
             updatedAt: nowIso,
           },
-          `bot:${entity.record.id}`,
+          ownerPrincipalId,
         );
         await store.appendAuditEvent({
           scope: botScope,
@@ -1357,13 +1940,16 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
             : {}),
         });
       }
-
       // High-risk commitment & frozen-thread guardrail (fail-closed -> auto-save draft)
-      // P2-2: Scan full stripped HTML up to MAX_BODY_HTML_LENGTH so 100k-200k text is never truncated
-      const htmlPlain = bodyHtml
-        ? sanitizeUntrustedExternalText(bodyHtml, MAX_BODY_HTML_LENGTH)
+      // V2.21 P1-1: Use O(N) `extractPlainTextFromHtml` on BOTH raw and sanitized HTML so inline tags
+      // (`<b>确认</b>下单`), comments (`确认<!--x-->下单`), and HTML entities (`&#x786e;&#x8ba4;下单`) NEVER split/bypass risk keywords!
+      const rawHtmlPlain = rawBodyHtmlInput
+        ? extractPlainTextFromHtml(rawBodyHtmlInput, MAX_BODY_HTML_LENGTH)
         : '';
-      const riskMatch = `${subject}\n${bodyText}\n${htmlPlain}`.match(
+      const sanitizedHtmlPlain = bodyHtml
+        ? extractPlainTextFromHtml(bodyHtml, MAX_BODY_HTML_LENGTH)
+        : '';
+      const riskMatch = `${subject}\n${bodyText}\n${rawHtmlPlain}\n${sanitizedHtmlPlain}`.match(
         BOT_HIGH_RISK_COMMITMENT_REGEX,
       );
       const threadFrozenByRisk = Boolean(
@@ -1382,6 +1968,18 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           ? `该会话因疑似承诺（「${triggeredPhrase}」）处于高危冻结状态，未获负责人与法务双控批准前禁止外发，已自动保存为草稿待人类复核`
           : `命中高危承诺/资金账号变更护栏（「${triggeredPhrase}」），已 fail-closed 拦截直发并自动保存为草稿，请人类负责人在 TorchLink 复核放行`;
         const reason = attachmentsNotice ? `${baseReason}。${attachmentsNotice}` : baseReason;
+        const ownerPrincipalId = await resolveBotDraftPrincipalId(
+          botScope,
+          entity,
+          credentialIssuedBy,
+        );
+        if (!ownerPrincipalId) {
+          return reply.code(409).send({
+            code: 'HTTP_ERROR',
+            blockedBy: 'draft_owner_principal_unavailable',
+            message: '命中高危护栏已拦截外发，但当前作用域缺少有效活跃主体 principal_id，无法写入复核草稿',
+          });
+        }
         const draftId =
           params?.draftId ?? `draft_risk_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
         const nowIso = new Date().toISOString();
@@ -1393,16 +1991,21 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
             threadId: replyThread?.id,
             senderMode: 'bot',
             botId: entity.record.id,
+            ownerBotId: entity.record.id,
             to: toParsed.emails.join(', '),
             cc: ccParsed.emails.length > 0 ? ccParsed.emails.join(', ') : undefined,
             subject,
             body: bodyText,
+            ...(bodyHtml ? { bodyHtml } : {}),
             attachments: [],
             botOriginated: true,
             approvedByHuman: false,
+            highRiskStatus: 'blocked_for_review',
+            pauseReason: reason,
+            triggeredPhrase,
             updatedAt: nowIso,
           },
-          `bot:${entity.record.id}`,
+          ownerPrincipalId,
         );
         await store.appendAuditEvent({
           scope: botScope,
@@ -1491,12 +2094,14 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
       }
 
       const inReplyToHeader = resolveReplyInReplyToHeader(replyThread);
+      const referencesHeader = resolveReplyReferencesHeader(replyThread, inReplyToHeader);
       const actionBaseId = `bgw_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
       const submissions: Array<{
         to: string;
         outcome: 'accepted' | 'rejected' | 'in_flight_unknown';
         rfc822MessageId: string;
         stalwartSubmissionId?: string;
+        uploadedAttachmentBlobIds?: Record<string, string>;
         detail: string;
       }> = [];
 
@@ -1518,12 +2123,16 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           ...(validatedAttachments.length > 0 ? { attachmentBlobs } : {}),
           rfc822MessageId,
           ...(inReplyToHeader ? { inReplyTo: inReplyToHeader } : {}),
+          ...(referencesHeader.length > 0 ? { references: referencesHeader } : {}),
         });
         submissions.push({
           to: recipient,
           outcome: kernelRes.outcome,
           rfc822MessageId,
           stalwartSubmissionId: kernelRes.stalwartSubmissionId,
+          ...(kernelRes.uploadedAttachmentBlobIds
+            ? { uploadedAttachmentBlobIds: kernelRes.uploadedAttachmentBlobIds }
+            : {}),
           detail: kernelRes.detail,
         });
       }
@@ -1544,6 +2153,8 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
       const anyUnknown = unknownSubmissions.length > 0;
       const primarySub = acceptedSubmissions[0] ?? unknownSubmissions[0] ?? submissions[0]!;
 
+      const publicSubmissions = submissions.map(({ uploadedAttachmentBlobIds: _omit, ...rest }) => rest);
+
       if (allRejected) {
         await store.appendAuditEvent({
           scope: botScope,
@@ -1558,7 +2169,7 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
             subject,
             detail: primarySub.detail,
             rejectedRecipients,
-            submissions,
+            submissions: publicSubmissions,
           },
         });
         return reply.code(502).send({
@@ -1567,9 +2178,34 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           blockedBy: 'kernel_rejected',
           message: `邮局内核明确拒收（未发出）：${primarySub.detail}`,
           rejectedRecipients,
-          submissions,
+          submissions: publicSubmissions,
         });
       }
+
+      // V2.21: Backfill real JMAP uploaded blobIds into Sent attachments so Bot can re-download & verify
+      const uploadedBlobIds =
+        acceptedSubmissions.find((s) => s.uploadedAttachmentBlobIds)?.uploadedAttachmentBlobIds ?? {};
+      const persistedSentAttachments: MailAttachment[] = validatedAttachments.map((att) => {
+        const blobId = uploadedBlobIds[att.id];
+        return {
+          id: att.id,
+          name: att.name,
+          sizeLabel: att.sizeLabel,
+          sizeBytes: att.sizeBytes,
+          sha256: att.sha256,
+          contentType: att.contentType,
+          ...(blobId ? { blobId, source: 'stalwart_jmap' as const } : {}),
+        };
+      });
+      const publicAttachmentsSummary = persistedSentAttachments.map((att) => ({
+        id: att.id,
+        attachmentId: att.id,
+        name: att.name,
+        contentType: att.contentType,
+        sizeBytes: att.sizeBytes ?? 0,
+        sha256: att.sha256,
+        downloadable: isAttachmentDownloadable(att),
+      }));
 
       const nowIso = new Date().toISOString();
       const outgoingMsg: MailMessage = {
@@ -1578,19 +2214,14 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         senderDisplay: `${senderDisplay}（${fromMailbox}）`,
         senderEmail: fromMailbox,
         senderBotId: entity.record.id,
+        to: [...toParsed.emails],
+        ...(ccParsed.emails.length > 0 ? { cc: [...ccParsed.emails] } : {}),
         rfcMessageId: acceptedSubmissions[0]?.rfc822MessageId,
         timeLabel: nowIso.slice(11, 16),
         sentAtIso: nowIso,
         bodyText,
         bodyHtml,
-        attachments: validatedAttachments.map((att) => ({
-          id: att.id,
-          name: att.name,
-          sizeLabel: att.sizeLabel,
-          sizeBytes: att.sizeBytes,
-          sha256: att.sha256,
-          contentType: att.contentType,
-        })),
+        attachments: persistedSentAttachments,
       };
 
       const partialNotice = hasPartialRejection
@@ -1702,13 +2333,15 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           cc: ccParsed.emails,
           subject,
           messageId: primarySub.rfc822MessageId,
+          sentMessageId: outgoingMsg.id,
           stalwartSubmissionId: primarySub.stalwartSubmissionId ?? null,
           deliveryStatus,
           acceptedRecipients,
           unknownRecipients,
           rejectedRecipients,
-          submissions,
+          submissions: publicSubmissions,
           inReplyTo: inReplyToHeader ?? null,
+          references: referencesHeader,
           draftIdConsumed: params?.draftId && !hasPartialRejection ? params.draftId : null,
           templateId: params?.templateId ?? null,
           attachments: auditAttachmentsSummary,
@@ -1725,6 +2358,7 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         directCredentialsExposed: false,
         result: {
           messageId: primarySub.rfc822MessageId,
+          sentMessageId: outgoingMsg.id,
           threadId: savedThreadId,
           from: fromMailbox,
           to: toParsed.emails,
@@ -1735,14 +2369,299 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           acceptedRecipients,
           unknownRecipients,
           rejectedRecipients,
-          submissions,
+          submissions: publicSubmissions,
           stalwartSubmissionId: primarySub.stalwartSubmissionId,
           detail: hasPartialRejection ? partialNotice : primarySub.detail,
         },
       });
+      } finally {
+        if (draftSendLockKey) {
+          inFlightDraftSends.delete(draftSendLockKey);
+        }
+      }
     }
 
-    // 6. list_templates
+    // 5b. internal_forward (V2.21: controlled same-tenant/same-legal-entity active Bot pure-internal forward, <= 3 hops, zero external leakage)
+    if (action === 'internal_forward') {
+      if (params?.externalRecipients && params.externalRecipients.length > 0) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          blockedBy: 'external_recipients_forbidden',
+          message: '企业内部转发严禁携带任何外部收件人或外部抄送，已 fail-closed 拦截以防外泄',
+        });
+      }
+      if (params?.to !== undefined || params?.cc !== undefined) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          blockedBy: 'external_recipients_forbidden',
+          message: '企业内部转发仅允许指定同企业活跃 targetBotId，禁止直接传入外部 to/cc 地址',
+        });
+      }
+
+      const sourceThreadId = params?.threadId ?? params?.sourceThreadId;
+      if (!sourceThreadId) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          message: 'internal_forward 动作必须提供 params.threadId（或 sourceThreadId）',
+        });
+      }
+
+      const rawTargetBotId = params?.targetBotId?.trim();
+      const rawTargetEmail = params?.targetEmail?.trim().toLowerCase();
+      if (!rawTargetBotId && !rawTargetEmail) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          message: 'internal_forward 动作必须提供目标内部 Bot 的 params.targetBotId',
+        });
+      }
+      if (rawTargetBotId && rawTargetBotId.includes('@')) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          blockedBy: 'external_recipients_forbidden',
+          message: 'targetBotId 不得直接填写外部邮箱地址，请传入同企业活跃内部 Bot 的 botId',
+        });
+      }
+
+      const sourceThread = await store.getMailThread(botScope, sourceThreadId);
+      if (!sourceThread) {
+        return reply.code(404).send({
+          code: 'HTTP_ERROR',
+          blockedBy: 'thread_not_found',
+          message: '未在当前 Bot 三元隔离作用域内找到源邮件会话',
+        });
+      }
+      if (!isThreadOwnedByBot(sourceThread, entity)) {
+        return reply.code(403).send({
+          code: '403_FORBIDDEN',
+          blockedBy: 'bot_thread_ownership_mismatch',
+          message: '单 Bot 最小权限拦截：源会话不属于当前 Bot，禁止越权转发他人会话',
+        });
+      }
+
+      const sameEntityBots = await store.listBotsByLegalEntity(
+        botScope.tenantId,
+        botScope.legalEntityId,
+      );
+      let targetBot: BotEntity | undefined;
+      if (rawTargetBotId) {
+        targetBot = sameEntityBots.find((b) => b.record.id === rawTargetBotId);
+        if (targetBot && rawTargetEmail && targetBot.record.mailbox.trim().toLowerCase() !== rawTargetEmail) {
+          return reply.code(400).send({
+            code: 'HTTP_ERROR',
+            blockedBy: 'target_bot_mismatch',
+            message: '传入的 targetBotId 与 targetEmail 不一致，已 fail-closed 拦截',
+          });
+        }
+      } else if (rawTargetEmail) {
+        targetBot = sameEntityBots.find(
+          (b) => b.record.mailbox.trim().toLowerCase() === rawTargetEmail,
+        );
+      }
+
+      // V2.21 P2-2: Uniform 404 target_bot_not_found whenever target Bot is missing, out-of-scope, or non-active
+      // (zero disclosure of non-active Bot's name or status)
+      if (!targetBot || targetBot.record.status !== 'active') {
+        return reply.code(404).send({
+          code: 'HTTP_ERROR',
+          blockedBy: 'target_bot_not_found',
+          message: '未在当前企业同租户同法人作用域内找到可用的活跃内部目标 Bot',
+        });
+      }
+
+      const prevHop = sourceThread.internalForwardMeta?.hopCount ?? 0;
+      const nextHop = prevHop + 1;
+      const prevVisited = Array.from(
+        new Set([...(sourceThread.internalForwardMeta?.visitedBotIds ?? []), entity.record.id]),
+      );
+
+      if (nextHop > MAX_INTERNAL_FORWARD_HOPS) {
+        await store.appendAuditEvent({
+          scope: botScope,
+          actorPrincipalId: `bot:${entity.record.id}`,
+          eventType: 'bot_gateway.internal_forward.loop_circuit_broken',
+          resourceType: 'mail_thread',
+          resourceId: sourceThread.id,
+          payload: {
+            reason: 'max_hops_exceeded',
+            attemptedHop: nextHop,
+            fromBotId: entity.record.id,
+            targetBotId: targetBot.record.id,
+            visitedBotIds: prevVisited,
+          },
+        });
+        return reply.code(422).send({
+          code: 'HTTP_ERROR',
+          blockedBy: 'internal_forward_max_hops_exceeded',
+          message: `防死循环熔断触发：内部转发跳数已超过上限（最多 ${MAX_INTERNAL_FORWARD_HOPS} 跳，当前第 ${nextHop} 跳），已阻断转发并转人工处理`,
+        });
+      }
+
+      if (prevVisited.includes(targetBot.record.id)) {
+        await store.appendAuditEvent({
+          scope: botScope,
+          actorPrincipalId: `bot:${entity.record.id}`,
+          eventType: 'bot_gateway.internal_forward.loop_circuit_broken',
+          resourceType: 'mail_thread',
+          resourceId: sourceThread.id,
+          payload: {
+            reason: 'visited_bot_cycle_detected',
+            attemptedHop: nextHop,
+            fromBotId: entity.record.id,
+            targetBotId: targetBot.record.id,
+            visitedBotIds: prevVisited,
+          },
+        });
+        return reply.code(422).send({
+          code: 'HTTP_ERROR',
+          blockedBy: 'internal_forward_cycle_detected',
+          message: `防死循环熔断触发：检测到环路转发（${targetBot.record.name} 已在本次转发链中或为发件 Bot 自身），已自动熔断并转人工处理`,
+        });
+      }
+
+      const rawNote = (params?.internalNote ?? '').trim();
+      if (rawNote.length > MAX_INTERNAL_FORWARD_NOTE_LENGTH) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          message: `内部转交批注长度不得超过 ${MAX_INTERNAL_FORWARD_NOTE_LENGTH} 字符`,
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      const visitedBotIds = [...prevVisited, targetBot.record.id];
+      const lastMsg = sourceThread.messages[sourceThread.messages.length - 1];
+      const sanitizedExcerpt = stripExternalLinksForInternalForward(
+        lastMsg?.bodyText || sourceThread.snippet || '',
+      );
+      const cleanForwardSubject = stripExternalLinksForInternalForward(sourceThread.subject).slice(
+        0,
+        480,
+      );
+      const noteText = rawNote
+        ? stripExternalLinksForInternalForward(rawNote)
+        : '请基于以下内部转交摘要跟进核对。';
+      const bodyText = [
+        `【纯内部 Bot 转交批注（第 ${nextHop}/${MAX_INTERNAL_FORWARD_HOPS} 跳 · 已物理隔离外部收件人与外链）】`,
+        noteText,
+        '',
+        `--- 源会话摘要（原主题：${cleanForwardSubject}） ---`,
+        sanitizedExcerpt,
+      ].join('\n');
+
+      const targetScope: IsolationScope = {
+        tenantId: targetBot.tenantId,
+        legalEntityId: targetBot.legalEntityId,
+        projectId: targetBot.projectId,
+      };
+      const newThreadId = `m_int_bot_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const internalThread: MailThread = {
+        id: newThreadId,
+        folder: 'inbox',
+        unread: true,
+        pending: true,
+        starred: false,
+        labels: [{ id: 'tag-internal-bot', name: '内部 Bot 转交', color: '#0284c7' }],
+        fromName: `${entity.record.name} → ${targetBot.record.name}`,
+        fromEmail: entity.record.mailbox,
+        // Physically isolated pure-internal participants: ZERO external addresses or reply headers!
+        participants: [entity.record.mailbox, targetBot.record.mailbox],
+        timeLabel: nowIso.slice(11, 16),
+        subject: `[内部转交] ${cleanForwardSubject}`,
+        snippet: noteText.slice(0, 64),
+        verificationLevel: 'E2',
+        verifyLabel: '本企业内部纯内链（已断外链）',
+        botHandling: true,
+        botId: targetBot.record.id,
+        botName: targetBot.record.name,
+        botQueuedAutoReplies: 0,
+        humanTakenOver: false,
+        noticeType: 'blue',
+        noticeText: `纯内部新线程（第 ${nextHop}/${MAX_INTERNAL_FORWARD_HOPS} 跳）：已自动清空全部外部收件人并剥离外链与外部回邮头，绝不外泄。`,
+        messages: [
+          {
+            id: `msg_int_bot_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+            outgoing: false,
+            senderDisplay: `${entity.record.name}（内部转交给 ${targetBot.record.name}）`,
+            senderEmail: entity.record.mailbox,
+            senderBotId: entity.record.id,
+            to: [targetBot.record.mailbox],
+            timeLabel: nowIso.slice(11, 16),
+            sentAtIso: nowIso,
+            bodyText,
+            attachments: [],
+          },
+        ],
+        securityDetails: {
+          atSendTime: `Bot 内部转交：已物理隔离外部地址、外链与外部回邮头，仅在 ${entity.record.mailbox} 与同企业活跃 Bot ${targetBot.record.mailbox} 之间创建纯内部新线程（第 ${nextHop}/${MAX_INTERNAL_FORWARD_HOPS} 跳）。`,
+          currentStatus: '当前：纯内部协同线程，禁止自动外发至源线程外部收件人。',
+          coverageGap: '覆盖缺口：本线程仅限本企业同法人内部协作使用。',
+          inboundDomainCheck: {
+            level: 'E2',
+            spf: 'pass',
+            dkim: 'pass',
+            dmarc: 'pass',
+            summary: '本企业同法人内部 Bot 安全转发（已物理断开外部收件人链与外链）。',
+          },
+        },
+        internalForwardMeta: {
+          isInternalOnly: true,
+          sourceThreadId: sourceThread.id,
+          targetBotId: targetBot.record.id,
+          targetBotName: targetBot.record.name,
+          targetBotMailbox: targetBot.record.mailbox,
+          hopCount: nextHop,
+          maxHops: 3,
+          visitedBotIds,
+          externalRecipientsStripped: true,
+        },
+      };
+
+      const savedThread = await store.saveMailThread(targetScope, internalThread);
+      await store.appendAuditEvent({
+        scope: botScope,
+        actorPrincipalId: `bot:${entity.record.id}`,
+        eventType: 'bot_gateway.internal_forward',
+        resourceType: 'mail_thread',
+        resourceId: savedThread.id,
+        payload: {
+          sourceThreadId: sourceThread.id,
+          fromBotId: entity.record.id,
+          fromBotMailbox: entity.record.mailbox,
+          targetBotId: targetBot.record.id,
+          targetBotMailbox: targetBot.record.mailbox,
+          hopCount: nextHop,
+          maxHops: MAX_INTERNAL_FORWARD_HOPS,
+          visitedBotIds,
+          externalRecipientsStripped: true,
+        },
+      });
+
+      return reply.code(200).send({
+        allowed: true,
+        action,
+        authMode,
+        botId: entity.record.id,
+        fencingEpoch: entity.fencingEpoch,
+        proxiedViaBff: true,
+        directCredentialsExposed: false,
+        result: {
+          threadId: savedThread.id,
+          sourceThreadId: sourceThread.id,
+          fromBotId: entity.record.id,
+          fromBotMailbox: entity.record.mailbox,
+          targetBotId: targetBot.record.id,
+          targetBotName: targetBot.record.name,
+          targetBotMailbox: targetBot.record.mailbox,
+          hopCount: nextHop,
+          maxHops: MAX_INTERNAL_FORWARD_HOPS,
+          visitedBotIds,
+          externalRecipientsIsolated: true,
+          externalRecipientsStripped: true,
+          message: `已纯内部转交给「${targetBot.record.name}」（第 ${nextHop}/${MAX_INTERNAL_FORWARD_HOPS} 跳，已物理隔离外部收件人与外链）`,
+        },
+      });
+    }
+
+    // 6. list_templates (V2.21: includes safe bodyPreview <= 400 chars & variable placeholder hints)
     if (action === 'list_templates') {
       const templates = await store.listMailTemplates(botScope);
       return reply.code(200).send({
@@ -1755,34 +2674,94 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         directCredentialsExposed: false,
         result: {
           count: templates.length,
-          templates: templates.map((t) => ({
-            id: t.id,
-            name: t.name,
-            category: t.category,
-            description: t.visualDesign?.brandSubtitle || t.subjectTemplate,
-            subjectTemplate: t.subjectTemplate,
-            appendBotSignature: t.appendBotSignature,
-            hasVisualDesign: Boolean(t.visualDesign),
-            updatedAt: t.updatedAt,
-          })),
+          templates: templates.map((t) => {
+            const placeholders = extractTemplatePlaceholders(t.subjectTemplate, t.bodyTemplate);
+            return {
+              id: t.id,
+              name: t.name,
+              category: t.category,
+              description: t.visualDesign?.brandSubtitle || t.subjectTemplate,
+              subjectTemplate: t.subjectTemplate,
+              bodyPreview: sanitizeUntrustedExternalText(t.bodyTemplate, 400),
+              placeholders,
+              placeholderHint:
+                placeholders.length > 0
+                  ? `检测到变量占位符：${placeholders.join('、')}，请在起草或发信时替换为具体业务值`
+                  : '无显式花括号变量占位符，可直接传入 templateId 引用或通过 subject/bodyText 覆写',
+              appendBotSignature: t.appendBotSignature,
+              hasVisualDesign: Boolean(t.visualDesign),
+              updatedAt: t.updatedAt,
+            };
+          }),
         },
       });
     }
 
-    // 7. list_contacts (preserved)
+    // 7. list_contacts (V2.21: search/group/type/limit 1..100 + projects same-(tenant, legalEntity) active internal_bot peers)
     if (action === 'list_contacts') {
-      const contacts = await store.listContacts(botScope);
-      const group = params?.contactGroup ?? 'all';
+      const [storedContacts, entityBots] = await Promise.all([
+        store.listContacts(botScope),
+        store.listBotsByLegalEntity(botScope.tenantId, botScope.legalEntityId),
+      ]);
+
+      const internalBotContacts = entityBots
+        .filter((b) => b.record.status === 'active' && b.record.id !== entity.record.id)
+        .map((b) => ({
+          id: `c_intbot_${b.record.id}`,
+          group: 'internal_bot' as const,
+          kind: 'internal_bot' as const,
+          internalBotId: b.record.id,
+          name: b.record.name,
+          org: b.record.org,
+          roleLabel: `${b.record.role}（本企业内部）`,
+          identifiers: [
+            {
+              id: `id_intbot_${b.record.id}`,
+              email: b.record.mailbox,
+              status: 'primary' as const,
+              effectiveFrom: b.record.since.slice(0, 10) || '2026-12-18',
+              verifiedByReview: true,
+              note: '本企业同法人已启用内部 Bot，支持断外链安全内部转发',
+            },
+          ],
+          regularPhones: [] as string[],
+          verificationLevel: 'E2' as const,
+          verifyLabel: '本企业内部 Bot',
+          verifyEvidence: [
+            `企业内部编号：${b.record.internalId}`,
+            `授权人：${b.record.approver}`,
+            `独立邮箱：${b.record.mailbox}`,
+          ],
+          tags: ['本企业内部', b.record.role],
+          note: '本企业内部协同 Bot，仅限同租户同法人内部协作；跨法人主体绝不混入。',
+        }));
+
+      const allContacts = [...storedContacts, ...internalBotContacts];
+      const filterGroup = params?.type ?? params?.group ?? params?.contactGroup ?? 'all';
       const searchLower = params?.search?.toLowerCase();
-      const filtered = contacts.filter((c) => {
-        if (group !== 'all' && c.group !== group) return false;
+      const limit = params?.limit ?? 50;
+
+      const filtered = allContacts.filter((c) => {
+        if (filterGroup === 'external') {
+          if (c.group === 'internal_bot') return false;
+        } else if (filterGroup !== 'all') {
+          if (c.group !== filterGroup) return false;
+        }
         if (!searchLower) return true;
-        return (
-          c.name.toLowerCase().includes(searchLower) ||
-          c.org.toLowerCase().includes(searchLower) ||
-          c.identifiers.some((id) => id.email.toLowerCase().includes(searchLower))
-        );
+        const hay = [
+          c.name,
+          c.org,
+          c.roleLabel ?? '',
+          c.note ?? '',
+          ...c.tags,
+          ...c.identifiers.map((id) => id.email),
+        ]
+          .join(' ')
+          .toLowerCase();
+        return hay.includes(searchLower);
       });
+
+      const paged = filtered.slice(0, limit);
       return reply.code(200).send({
         allowed: true,
         action,
@@ -1792,21 +2771,32 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         proxiedViaBff: true,
         directCredentialsExposed: false,
         result: {
-          count: filtered.length,
-          contacts: filtered.map((c) => ({
-            id: c.id,
-            group: c.group,
-            kind: c.kind,
-            name: c.name,
-            org: c.org,
-            roleLabel: c.roleLabel,
-            verificationLevel: c.verificationLevel,
-            verifyLabel: c.verifyLabel,
-            confirmedEmails: c.identifiers
+          count: paged.length,
+          total: filtered.length,
+          limit,
+          contacts: paged.map((c) => {
+            const confirmedEmails = c.identifiers
               .filter((i) => i.status === 'primary' || i.status === 'historical')
-              .map((i) => ({ email: i.email, status: i.status })),
-            tags: c.tags,
-          })),
+              .map((i) => ({ email: i.email, status: i.status }));
+            const primaryEmail =
+              c.identifiers.find((i) => i.status === 'primary')?.email ??
+              confirmedEmails[0]?.email ??
+              null;
+            return {
+              id: c.id,
+              group: c.group,
+              kind: c.kind,
+              ...(c.internalBotId ? { internalBotId: c.internalBotId } : {}),
+              name: c.name,
+              org: c.org,
+              roleLabel: c.roleLabel,
+              verificationLevel: c.verificationLevel,
+              verifyLabel: c.verifyLabel,
+              primaryEmail,
+              confirmedEmails,
+              tags: c.tags,
+            };
+          }),
         },
       });
     }
@@ -1878,11 +2868,11 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
       });
     }
 
-    // 9. Legacy default actions: read_sync_health / prepare_draft_intent / check_mailbox_status
-    const syncHealth = await kernel.getMailboxSyncHealth(
-      `mbx_${entity.record.id}`,
-      entity.record.mailbox,
-    );
+    // 9. Mailbox sync health & kernel probe: read_sync_health / prepare_draft_intent / check_mailbox_status
+    const [syncHealth, kernelHealth] = await Promise.all([
+      kernel.getMailboxSyncHealth(`mbx_${entity.record.id}`, entity.record.mailbox),
+      kernel.probeHealth(),
+    ]);
 
     return reply.code(200).send({
       allowed: true,
@@ -1895,7 +2885,15 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
       result: {
         mailboxAddress: entity.record.mailbox,
         overallSyncState: syncHealth.overallState,
+        summaryText: syncHealth.summaryText,
         lastSyncedAt: syncHealth.lastSyncedAt,
+        directories: syncHealth.directories,
+        kernelHealth: {
+          healthy: kernelHealth.healthy,
+          protocol: kernelHealth.protocol,
+          latencyMs: kernelHealth.latencyMs,
+          detail: kernelHealth.detail,
+        },
       },
     });
   });

@@ -1,37 +1,102 @@
 # `@torchlink/mcp-server` — TorchLink 受控邮件标准 MCP Server
 
-轻量、零外部运行时依赖的 **Model Context Protocol (MCP) JSON-RPC 2.0 over stdio** 服务端，基于 TorchLink BFF 受控网关 `POST /api/v1/internal/bot-gateway/execute` 封装，供 Orca Bot 及任何兼容 MCP 的 Agent 客户端安全挂载专属企业邮箱。
+轻量、零外部运行时依赖（`"dependencies": {}`）的 **Model Context Protocol (MCP) JSON-RPC 2.0 over stdio** 服务端，基于 TorchLink BFF 受控网关 `POST /api/v1/internal/bot-gateway/execute` 与授权流式下载端点封装，供兼容 MCP 的 Agent 客户端安全挂载专属企业邮箱与通讯录闭环。
 
 ## 核心安全边界
 
-- **Per-Bot 最小权限凭据**：使用 `POST /api/v1/bots/:id/gateway-token/issue` 签发的专属 `tlbot_...` 凭据（BFF 仅存 SHA-256 哈希，严禁明文入库），强制绑定唯一 `(tenantId, legalEntityId, projectId, botId, fencingEpoch)`，无法冒充其他 Bot。
+- **Per-Bot 最小权限凭据**：使用 `POST /api/v1/bots/:id/gateway-token/issue` 签发的专属 `tlbot_...` 凭据（BFF 仅存 SHA-256 哈希，严禁明文入库），强制绑定唯一 `(tenantId, legalEntityId, projectId, botId, fencingEpoch)`，无法冒充其他 Bot 或访问人类私人会话/草稿。
 - **秒级撤权**：Bot 被停用（`stop-and-handover`）、轮换或吊销凭据后，下一次 MCP 调用立即 fail-closed 返回 `401/403`。
-- **防提示词注入围栏**：`torchlink_read_thread` 输出顶部强制标注 `[UNTRUSTED EXTERNAL EMAIL CONTENT]`，且移除外部邮件中的 `<script>` / 危险 HTML。
-- **高危承诺拦截**：`torchlink_send_email` 命中排产/留货/打款/改收款账号等高危词时，fail-closed 拦截直发并自动保存为草稿待人类复核。
-- **受权附件下载与落盘防线**：`torchlink_download_attachment` 通过 `GET /api/v1/internal/bot-gateway/messages/:messageId/attachments/:attachmentId/content` 执行常量内存流式下载，实时校验单件字节上限（默认 25 MiB）与 `X-TorchLink-Attachment-Sha256` 完整性；对服务端文件名执行严格净化（拦截路径穿越、控制字符、NTFS ADS 冒号、Windows 保留设备名），并对 `savePath` 强制执行敏感路径黑名单（`.ssh`/`.aws`/`.gnupg`/`torchlink-mcp`/当前 `--config`/`.env`/`.pem`/`.key`/Shell 启动脚本/Windows 启动目录）、父目录 `realpath` 校验、拒绝符号链接及 `O_CREAT | O_EXCL` 禁止静默覆写已有文件。
+- **防提示词注入围栏与内部 E2 防伪核验**：`torchlink_read_thread` 输出顶部强制标注 `[UNTRUSTED EXTERNAL EMAIL CONTENT]`，并清晰展示 `to`/`cc` 收件人明细与身份核验等级（同企业内部直投 `E2` vs 外部来信 `E1`/`E0`）。
+- **高危承诺拦截**：`torchlink_send_email`（含通过 `draftId` 自动回填发送）命中排产/留货/打款/改收款账号等高危词时，fail-closed 拦截直发并自动保存为草稿待人类复核（附件不外发）。
+- **纯内部转发防外泄与防环路**：`torchlink_internal_forward` 仅允许转发给同租户同法人下其他活跃内部 Bot，物理剥离外部收件人、外链与外部回邮头，并强制执行 `<= 3` 跳与已访问节点防死循环熔断。
+- **受权附件下载与落盘防线**：`torchlink_download_attachment` 通过授权流式接口执行常量内存下载（同时支持收件箱与 Sent 已发附件复核），实时校验单件字节上限（默认 25 MiB）与 `X-TorchLink-Attachment-Sha256` 完整性；对文件名与 `savePath` 执行严格防穿越、敏感路径黑名单与 `O_CREAT | O_EXCL` 防覆写校验。
 - **严禁命令行传密**：禁止通过 `--token` / `--credential` 等 CLI 参数传密钥，仅允许 `--config <path>` 读取受限权限本地 JSON 文件或环境变量。
 
-## 工具清单
+## 工具清单（全部 13 个工具）
 
-| 工具名 | 用途 |
-| --- | --- |
-| `torchlink_whoami` | 查看当前绑定 Bot 的专属邮箱、名称、组织与权限边界 |
-| `torchlink_list_threads` | 分页查询当前 Bot 专属邮箱的收件箱/已发送/草稿会话（含附件元数据摘要） |
-| `torchlink_read_thread` | 读取指定会话全文与附件清单（含 `messageId`/`attachmentId`，带防提示词注入安全围栏） |
-| `torchlink_download_attachment` | 流式受权下载当前 Bot 归属邮件中的附件到本地安全目录或指定路径（含 SHA-256 校验与防路径穿越/防覆写防线） |
-| `torchlink_create_draft` | 以当前 Bot 邮箱创建或更新邮件草稿 |
-| `torchlink_send_email` | 以当前 Bot 邮箱对外发信或回复会话（支持安全二进制附件，走受控风控护栏） |
-| `torchlink_list_templates` | 查询企业可用品牌 HTML 邮件模板列表 |
+| # | 工具名 | 用途 |
+| --- | --- | --- |
+| 1 | `torchlink_whoami` | 查看当前绑定 Bot 的专属邮箱、名称、组织、激活状态与权限边界 |
+| 2 | `torchlink_list_threads` | 分页（`offset`/`limit`，返回 `total`/`hasMore`/`nextOffset`）与全文搜索（主题/发件人/正文/附件名）当前 Bot 邮箱会话 |
+| 3 | `torchlink_read_thread` | 读取指定会话全文、每条消息的 `to`/`cc` 明细、内部/外部核验等级与附件清单（带防提示词注入围栏） |
+| 4 | `torchlink_download_attachment` | 流式受权下载当前 Bot 归属收件或已发邮件中的附件到本地安全路径（含 SHA-256 校验与防覆写防线） |
+| 5 | `torchlink_create_draft` | 以当前 Bot 邮箱创建或更新邮件草稿（完整保留净化后的 `bodyHtml`） |
+| 6 | `torchlink_read_draft` | 查看当前 Bot 归属草稿的完整正文（含 `bodyHtml`）、收件人/抄送、关联会话与人工审批/高危拦截状态 |
+| 7 | `torchlink_delete_draft` | 删除当前 Bot 归属的指定草稿 |
+| 8 | `torchlink_send_email` | 以当前 Bot 邮箱发信或回复会话（支持本地安全二进制附件、传 `draftId` 自动回填省略字段、自动组装 `In-Reply-To`/`References` 头） |
+| 9 | `torchlink_list_templates` | 查询企业可用品牌 HTML 邮件模板列表、安全正文预览及变量占位提示 |
+| 10 | `torchlink_update_thread` | 整理会话状态：标已读/未读、归档/取消归档、标星、待办及增删自定义标签 |
+| 11 | `torchlink_list_contacts` | 按关键词/分组/类型查询企业通讯录主邮箱，并投影同企业其他活跃内部 Bot（`internal_bot`） |
+| 12 | `torchlink_mailbox_health` | 查询当前 Bot 邮箱同步健康状态、各目录水位与邮局内核连接状态 |
+| 13 | `torchlink_internal_forward` | 将当前 Bot 归属会话安全纯内部转交给同企业其他活跃 Bot（断外链、防环路 `<= 3` 跳，零外部投递） |
 
-### `torchlink_download_attachment` 参数与返回说明
+## 常用工具调用示例
 
-- **入参**：
-  - `messageId`（必填）：目标邮件消息 ID（来自 `torchlink_read_thread` 或 `torchlink_list_threads`）；
-  - `attachmentId`（必填）：目标附件 ID；
-  - `threadId`（可选）：目标会话 ID，透传以加速定位并执行会话归属校验；
-  - `savePath`（可选）：本地保存文件路径或已存在目录路径。省略时默认保存到受限隔离临时目录 `<os.tmpdir()>/torchlink-mcp-downloads/bot_<hash>/<unique>_<sanitizedFilename>`。
+### 1. 翻页与全文检索会话（`torchlink_list_threads`）
+
+```json
+{
+  "folder": "inbox",
+  "search": "报价单.xlsx",
+  "limit": 20,
+  "offset": 0
+}
+```
+
+### 2. 整理与标记会话（`torchlink_update_thread`）
+
+```json
+{
+  "threadId": "m_bot_in_example",
+  "unread": false,
+  "starred": true,
+  "pending": false,
+  "addLabels": ["优先跟进", "已核对"],
+  "removeLabels": ["待分类"]
+}
+```
+
+### 3. 草稿全生命周期与 `draftId` 自动回填发信
+
+```json
+// 1) 创建富文本草稿 -> 返回 draftId
+{
+  "to": ["partner@example.com"],
+  "cc": ["assistant@example.com"],
+  "subject": "项目进度同步",
+  "bodyText": "您好，附件为本周项目进度报告。",
+  "bodyHtml": "<p>您好，附件为本周<strong>项目进度报告</strong>。</p>"
+}
+
+// 2) 读取草稿核对内容与审批状态（torchlink_read_draft）
+{ "draftId": "draft_bot_example" }
+
+// 3) 仅传 draftId 触发服务端自动回填并发送（torchlink_send_email）
+{ "draftId": "draft_bot_example" }
+
+// 4) 或删除不需要的草稿（torchlink_delete_draft）
+{ "draftId": "draft_bot_example" }
+```
+
+### 4. 查询通讯录与受控内部 Bot 转发
+
+```json
+// 查询同企业活跃内部 Bot（torchlink_list_contacts）
+{ "type": "internal_bot", "search": "法务", "limit": 20 }
+
+// 纯内部转发（torchlink_internal_forward）
+{
+  "threadId": "m_bot_in_example",
+  "targetBotId": "bot_legal_review",
+  "internalNote": "请协助核查该来信中的商务条款边界。"
+}
+```
+
+### 5. 下载收件或已发附件（`torchlink_download_attachment`）
+
+- **入参**：`messageId`（必填）、`attachmentId`（必填）、`threadId`（可选）、`savePath`（可选；省略时写入隔离临时目录 `<os.tmpdir()>/torchlink-mcp-downloads/bot_<hash>/`）。
 - **返回 JSON**：`{ savedPath, filename, contentType, sizeBytes, sha256, messageId, attachmentId }`。
-- **安全边界**：默认上限 `25 MiB`（可通过 `maxDownloadBytes` 或环境变量 `TORCHLINK_MCP_MAX_DOWNLOAD_BYTES` 收紧），任何流式超限、网络中断或 SHA-256 校验不一致均自动清理残缺文件；默认拒绝覆盖已存在文件与写入符号链接/敏感系统路径。
+- **安全边界**：默认上限 `25 MiB`（可通过 `maxDownloadBytes` 或环境变量 `TORCHLINK_MCP_MAX_DOWNLOAD_BYTES` 收紧），任何超限、断连或 SHA-256 不一致均自动清理残缺文件；禁止写入符号链接、敏感系统路径或静默覆写已有文件。
 
 ## 构建
 
@@ -41,9 +106,9 @@ pnpm --filter @torchlink/mcp-server build
 
 构建产物为单文件可执行脚本：`packages/mcp-server/dist/cli.js`（零运行时依赖，Node.js 20+ 直接运行）。
 
-## 在 Windows PowerShell 中为 Orca Bot 挂载
+## 本地配置与挂载示例
 
-### 1. 创建仅当前用户可读的本地配置文件（切勿提交到 Git 或写入 MEMORY.md）
+### 1. 创建仅当前用户可读的本地配置文件（切勿提交到 Git）
 
 ```powershell
 $dir = "$env:USERPROFILE\.torchlink-mcp"
@@ -64,7 +129,7 @@ icacls $cfgPath /inheritance:r /grant:r "$($env:USERNAME):(R,W)" | Out-Null
 
 > Linux / macOS 可使用 `chmod 600 ~/.torchlink-mcp/my-bot.json`。
 
-### 2. 通过 `orca bot tools add` 挂载到目标 Bot
+### 2. 挂载命令示例
 
 ```powershell
 orca bot tools add --name torchlink-mail -- "node /path/to/TorchLink/packages/mcp-server/dist/cli.js --config $env:USERPROFILE\.torchlink-mcp\my-bot.json"
@@ -78,3 +143,4 @@ orca bot tools add --name torchlink-mail -- "node /path/to/TorchLink/packages/mc
 - `TORCHLINK_BFF_URL`：TorchLink BFF 地址（如 `http://127.0.0.1:8787`）
 - `TORCHLINK_BOT_CREDENTIAL`：Per-Bot 专属 `tlbot_...` 凭据
 - `TORCHLINK_MCP_TIMEOUT_MS`：可选超时毫秒数（默认 `15000`）
+- `TORCHLINK_MCP_MAX_DOWNLOAD_BYTES`：可选附件下载字节上限（默认 `26214400` 即 25 MiB）

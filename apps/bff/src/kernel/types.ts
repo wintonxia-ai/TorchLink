@@ -98,6 +98,8 @@ export interface KernelSubmitEmailRequest {
   attachmentBlobs?: Record<string, Buffer | Uint8Array>;
   rfc822MessageId: string;
   inReplyTo?: string;
+  /** V2.21: RFC 5322 References header chain for clean reply threading */
+  references?: string[];
 }
 
 export interface KernelSubmitCalendarInvitationRequest {
@@ -124,6 +126,8 @@ export interface KernelSubmitEmailResult {
   rejectReason?: 'sender_identity_not_found' | string;
   stalwartSubmissionId?: string;
   rfc822MessageId: string;
+  /** V2.21: Uploaded JMAP attachment blobIds keyed by attachment.id (enables Sent re-download) */
+  uploadedAttachmentBlobIds?: Record<string, string>;
   detail: string;
 }
 
@@ -139,6 +143,10 @@ export interface KernelInboundMessage {
   /** V2.13 P0-4: Parsed JMAP `sender` header email if present */
   senderEmail?: string | null;
   toEmail: string;
+  /** V2.21: Full parsed To address list for Reply-All visibility */
+  toEmails?: string[];
+  /** V2.21: Full parsed Cc address list for Reply-All visibility */
+  ccEmails?: string[];
   subject: string;
   bodyText: string;
   sentAtIso: string;
@@ -250,7 +258,10 @@ export interface SelfHostedMailKernelAdapter {
   hasMessageInSent(mailboxAddress: string, rfc822MessageId: string): Promise<boolean>;
 
   /** Drain or inspect newly arrived inbound messages stored in kernel mailbox */
-  listInboundMessages(mailboxAddress: string): Promise<KernelInboundMessage[]>;
+  listInboundMessages(
+    mailboxAddress: string,
+    options?: { limit?: number },
+  ): Promise<KernelInboundMessage[]>;
 
   /** V2.15: Authorized streaming blob download via RFC 8620 downloadUrl with strict identity & byte limit */
   downloadBlob(request: KernelDownloadBlobRequest): Promise<KernelDownloadBlobResult>;
