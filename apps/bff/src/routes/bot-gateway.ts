@@ -79,6 +79,7 @@ import {
   isValidMailSubject,
   sanitizeReferencesHeaderList,
 } from '../utils/mail-header-security';
+import type { InboundMailWebhookDispatcher } from '../webhooks/inbound-mail-notifier';
 
 export interface BotGatewayRouteDeps {
   store: BffStore;
@@ -90,6 +91,8 @@ export interface BotGatewayRouteDeps {
   attachmentDownloadRateLimitPerMin?: number;
   /** V2.22: Lease timeout (ms) for stale status_code=0 idempotency placeholders (default 120_000) */
   idempotencyInProgressTtlMs?: number;
+  /** V2.23: Optional per-mailbox real-time outbound webhook push dispatcher */
+  inboundMailNotifier?: InboundMailWebhookDispatcher;
 }
 
 const MAX_RECIPIENTS_PER_EMAIL = 20;
@@ -971,6 +974,7 @@ async function syncBotInboundMessagesBestEffort(
   kernel: SelfHostedMailKernelAdapter,
   scope: IsolationScope,
   bot: BotEntity,
+  inboundMailNotifier?: InboundMailWebhookDispatcher,
 ): Promise<void> {
   try {
     const inbound = await kernel.listInboundMessages(bot.record.mailbox);
@@ -1072,6 +1076,32 @@ async function syncBotInboundMessagesBestEffort(
         actorPrincipalId: `bot:${bot.record.id}`,
       });
       await store.markInboundMessageSynced(scope, msg.rfc822MessageId);
+      // V2.23: Stalwart JMAP fallback push (skips self-sent mail; deduped by rfcMessageId if already pushed)
+      const botMailboxLower = bot.record.mailbox.trim().toLowerCase();
+      if (
+        inboundMailNotifier?.hasMailbox(botMailboxLower) &&
+        verification.normalizedFromEmail !== botMailboxLower
+      ) {
+        try {
+          inboundMailNotifier.notifyMailReceived({
+            mailbox: botMailboxLower,
+            botId: bot.record.id,
+            threadId: newThread.id,
+            messageId: msg.id,
+            rfcMessageId: msg.rfc822MessageId,
+            from: verification.normalizedFromEmail,
+            fromDisplayName: verification.resolvedFromName,
+            subject: msg.subject,
+            receivedAtIso: msg.sentAtIso,
+            attachmentCount: msg.attachments.length,
+            channel: 'stalwart_jmap_sync',
+            verificationLevel: verification.verificationLevel,
+            auditScope: scope,
+          });
+        } catch {
+          // Non-blocking best-effort
+        }
+      }
     }
   } catch {
     // Best-effort sync: never fail list_threads if kernel probe lags transiently
@@ -1079,7 +1109,7 @@ async function syncBotInboundMessagesBestEffort(
 }
 
 export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayRouteDeps): void {
-  const { store, kernel, security, idempotencyInProgressTtlMs } = deps;
+  const { store, kernel, security, idempotencyInProgressTtlMs, inboundMailNotifier } = deps;
   // ZERO hardcoded fallback secret — missing secret fails closed in legacy shared-secret mode!
   const configuredBotGatewaySecret = security.botGatewaySharedSecret?.trim() || '';
   const isAutoSendLockedOnBoot = (): boolean =>
@@ -1347,7 +1377,13 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           message: 'list_threads 的 limit 参数不得超过 50',
         });
       }
-      await syncBotInboundMessagesBestEffort(store, kernel, botScope, entity);
+      await syncBotInboundMessagesBestEffort(
+        store,
+        kernel,
+        botScope,
+        entity,
+        inboundMailNotifier,
+      );
 
       const allThreads = await store.listMailThreads(botScope);
       const searchLower = params?.search?.toLowerCase();
@@ -2684,6 +2720,75 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         },
       });
 
+      // V2.23: Real-time outbound webhook push for same-domain accepted internal recipients (skips self-send)
+      if (inboundMailNotifier && acceptedSubmissions.length > 0) {
+        const senderDomain = extractDomain(fromMailbox);
+        const recipientTargets = new Map<string, string>();
+        for (const sub of acceptedSubmissions) {
+          const normalizedTo = sub.to.trim().toLowerCase();
+          if (normalizedTo && !recipientTargets.has(normalizedTo)) {
+            recipientTargets.set(normalizedTo, sub.rfc822MessageId);
+          }
+        }
+        if (submissions[0]?.outcome === 'accepted' && ccParsed.emails.length > 0) {
+          const firstRfcId = submissions[0].rfc822MessageId;
+          for (const ccAddr of ccParsed.emails) {
+            const normalizedCc = ccAddr.trim().toLowerCase();
+            if (normalizedCc && !recipientTargets.has(normalizedCc)) {
+              recipientTargets.set(normalizedCc, firstRfcId);
+            }
+          }
+        }
+        for (const [recipient, recipientRfcMessageId] of recipientTargets.entries()) {
+          if (
+            recipient === fromMailbox ||
+            !senderDomain ||
+            extractDomain(recipient) !== senderDomain ||
+            !inboundMailNotifier.hasMailbox(recipient)
+          ) {
+            continue;
+          }
+          let targetBotId: string | null = null;
+          let targetAuditScope: IsolationScope = botScope;
+          try {
+            const resolved = await store.findActiveInternalSenderByEmailInLegalEntity(
+              botScope.tenantId,
+              botScope.legalEntityId,
+              recipient,
+            );
+            if (resolved?.kind === 'bot') {
+              targetBotId = resolved.bot.record.id;
+              targetAuditScope = {
+                tenantId: resolved.bot.tenantId,
+                legalEntityId: resolved.bot.legalEntityId,
+                projectId: resolved.bot.projectId,
+              };
+            }
+          } catch {
+            // Best-effort recipient metadata lookup
+          }
+          try {
+            inboundMailNotifier.notifyMailReceived({
+              mailbox: recipient,
+              botId: targetBotId,
+              threadId: savedThreadId,
+              messageId: outgoingMsg.id,
+              rfcMessageId: recipientRfcMessageId,
+              from: fromMailbox,
+              fromDisplayName: senderDisplay,
+              subject,
+              receivedAtIso: nowIso,
+              attachmentCount: persistedSentAttachments.length,
+              channel: 'internal_bot_gateway',
+              verificationLevel: 'E2',
+              auditScope: targetAuditScope,
+            });
+          } catch {
+            // Never affect bot gateway send_email HTTP 200
+          }
+        }
+      }
+
       return reply.code(200).send({
         allowed: true,
         action,
@@ -2970,6 +3075,29 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           externalRecipientsStripped: true,
         },
       });
+
+      // V2.23: Real-time outbound webhook push for pure-internal Bot forward
+      if (inboundMailNotifier?.hasMailbox(targetBot.record.mailbox)) {
+        try {
+          inboundMailNotifier.notifyMailReceived({
+            mailbox: targetBot.record.mailbox,
+            botId: targetBot.record.id,
+            threadId: savedThread.id,
+            messageId: internalThread.messages[0]?.id ?? savedThread.id,
+            rfcMessageId: null,
+            from: entity.record.mailbox,
+            fromDisplayName: entity.record.name,
+            subject: internalThread.subject,
+            receivedAtIso: nowIso,
+            attachmentCount: 0,
+            channel: 'internal_forward',
+            verificationLevel: 'E2',
+            auditScope: targetScope,
+          });
+        } catch {
+          // Never affect internal_forward HTTP 200
+        }
+      }
 
       return reply.code(200).send({
         allowed: true,
@@ -4360,7 +4488,13 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
       const syncReplies = params?.syncReplies ?? true;
       let latest = invitation;
       if (syncReplies) {
-        await syncBotInboundMessagesBestEffort(store, kernel, botScope, entity);
+        await syncBotInboundMessagesBestEffort(
+        store,
+        kernel,
+        botScope,
+        entity,
+        inboundMailNotifier,
+      );
         latest = (await store.getCalendarInvitationById(botScope, invitationId)) ?? invitation;
       }
 

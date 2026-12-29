@@ -7,6 +7,7 @@ export * from './auth/host-assertion';
 export * from './crypto/bot-certificate';
 export * from './webhooks/svix-verify';
 export * from './webhooks/resend-inbound-client';
+export * from './webhooks/inbound-mail-notifier';
 export * from './utils/idempotency';
 export { extractPlainTextFromHtml, sanitizeOutgoingHtml } from './utils/html-text-extractor';
 export {

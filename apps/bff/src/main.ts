@@ -11,6 +11,7 @@ import { PgBffStore } from './store/pg-store';
 import { InMemoryTransactionalStore } from './store/in-memory-store';
 import { parseAttachmentDownloadConfigFromEnv } from './routes/mail';
 import { createBffServer } from './server';
+import { parseInboundMailWebhookConfigFromEnv } from './webhooks/inbound-mail-notifier';
 
 function readOptionalPem(filePath?: string): string | undefined {
   if (!filePath) return undefined;
@@ -74,12 +75,15 @@ async function main(): Promise<void> {
   const hostAssertionConfig = loadHostAssertionVerificationConfigFromEnv(process.env);
   // V2.15: Strict fail-closed startup validation for attachment download size & rate limit config
   const attachmentDownloadConfig = parseAttachmentDownloadConfigFromEnv(process.env);
+  // V2.23: Strict fail-closed startup validation for per-mailbox outbound inbound-mail webhooks
+  const inboundMailWebhookConfig = parseInboundMailWebhookConfigFromEnv(process.env);
 
   const { app } = await createBffServer({
     store,
     kernel,
     maxAttachmentDownloadBytes: attachmentDownloadConfig.maxAttachmentDownloadBytes,
     attachmentDownloadRateLimitPerMin: attachmentDownloadConfig.attachmentDownloadRateLimitPerMin,
+    ...(inboundMailWebhookConfig ? { inboundMailNotifier: inboundMailWebhookConfig } : {}),
     security: {
       cookieSecure: process.env.BFF_COOKIE_SECURE === 'true',
       autoSendLockedOnBoot: resolveAutoSendLockedOnBoot(process.env),

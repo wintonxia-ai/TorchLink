@@ -51,12 +51,14 @@ import type { SelfHostedMailKernelAdapter } from '../kernel/types';
 import type { BffStore, CalendarInvitationEntity } from '../store/types';
 import { acquireIdempotencySlot, parseIdempotencyKeyHeader } from '../utils/idempotency';
 import { syncInboundMessagesFromKernel } from './mail';
+import type { InboundMailWebhookDispatcher } from '../webhooks/inbound-mail-notifier';
 
 export interface CalendarRouteDeps {
   store: BffStore;
   kernel: SelfHostedMailKernelAdapter;
   security: SecurityOptions;
   idempotencyInProgressTtlMs?: number;
+  inboundMailNotifier?: InboundMailWebhookDispatcher;
 }
 
 const PrivateAuthBodySchema = z.object({
@@ -302,7 +304,7 @@ async function canPrincipalAccessCalendarInvitation(
 }
 
 export function registerCalendarRoutes(app: FastifyInstance, deps: CalendarRouteDeps): void {
-  const { store, kernel, security, idempotencyInProgressTtlMs } = deps;
+  const { store, kernel, security, idempotencyInProgressTtlMs, inboundMailNotifier } = deps;
 
   // 8a. GET /api/v1/calendar/week (plus V2.10 alias GET /api/v1/calendar/events)
   const handleGetCalendarWeek = async (
@@ -1358,7 +1360,13 @@ export function registerCalendarRoutes(app: FastifyInstance, deps: CalendarRoute
     const shouldSyncReplies =
       request.query.syncReplies === '1' || request.query.syncReplies === 'true';
     if (shouldSyncReplies) {
-      await syncInboundMessagesFromKernel(store, kernel, auth.scope, invitation.organizerEmail);
+      await syncInboundMessagesFromKernel(
+        store,
+        kernel,
+        auth.scope,
+        invitation.organizerEmail,
+        inboundMailNotifier,
+      );
       const refreshed = await store.getCalendarInvitationById(auth.scope, request.params.id);
       return reply.code(200).send(toCalendarInvitationRecord(refreshed ?? invitation));
     }

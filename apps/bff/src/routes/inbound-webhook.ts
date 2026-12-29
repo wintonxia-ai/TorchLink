@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
-import type { BffStore, ResolvedInboundRecipient } from '../store/types';
+import type { BffStore, IsolationScope, ResolvedInboundRecipient } from '../store/types';
+import type { InboundMailWebhookDispatcher } from '../webhooks/inbound-mail-notifier';
 import {
   extractEmailsList,
   ResendInboundClient,
@@ -20,6 +21,7 @@ export interface InboundWebhookConfig {
 export interface InboundWebhookRouteDeps {
   store: BffStore;
   config?: InboundWebhookConfig;
+  inboundMailNotifier?: InboundMailWebhookDispatcher;
 }
 
 interface ResendWebhookEnvelope {
@@ -100,7 +102,7 @@ export async function registerInboundWebhookRoutes(
   app: FastifyInstance,
   deps: InboundWebhookRouteDeps,
 ): Promise<void> {
-  const { store, config } = deps;
+  const { store, config, inboundMailNotifier } = deps;
 
   const inboundClient = new ResendInboundClient({
     apiKey: config?.resendApiKey,
@@ -290,9 +292,12 @@ export async function registerInboundWebhookRoutes(
       // 7. Ingest into each matched isolation scope with thread merging & audit trail
       const authSummary = extractInboundAuthSummary(email.rawHeaders);
       const ingestedResults: Array<{
+        scopeKey: string;
+        scope: IsolationScope;
         recipientMailbox: string;
         threadId: string;
         messageId: string;
+        verificationLevel: 'E2' | 'E1' | 'E0';
         mergedIntoExistingThread: boolean;
         matchStrategy: string;
       }> = [];
@@ -323,6 +328,19 @@ export async function registerInboundWebhookRoutes(
             authSummary,
           });
 
+          // V2.23 P2-3: Record canonical bracketed RFC Message-ID in synced_inbound_messages (zero SQL migration)
+          // so a BFF restart (clearing in-memory dedupCache) never causes Stalwart JMAP fallback to double-push.
+          if (email.rfcMessageId) {
+            const bareRfcId = email.rfcMessageId.trim().replace(/^<+/, '').replace(/>+$/, '').trim();
+            if (bareRfcId) {
+              try {
+                await store.markInboundMessageSynced(target.scope, `<${bareRfcId}>`);
+              } catch {
+                // Best-effort cross-restart dedup marker; never block or fail Resend HTTP 200
+              }
+            }
+          }
+
           await store.appendAuditEvent({
             scope: target.scope,
             actorPrincipalId: 'system:inbound_webhook',
@@ -344,10 +362,21 @@ export async function registerInboundWebhookRoutes(
             },
           });
 
+          const inboundMsgLevel = result.message.securitySnapshot?.inboundDomainCheck.level;
+          const normalizedVerificationLevel: 'E2' | 'E1' | 'E0' =
+            inboundMsgLevel === 'E2'
+              ? 'E2'
+              : inboundMsgLevel === 'E1' || authSummary.e1Eligible
+                ? 'E1'
+                : 'E0';
+
           ingestedResults.push({
+            scopeKey: `${target.scope.tenantId}::${target.scope.legalEntityId}::${target.scope.projectId}`,
+            scope: target.scope,
             recipientMailbox: target.recipientMailbox,
             threadId: result.thread.id,
             messageId: result.message.id,
+            verificationLevel: normalizedVerificationLevel,
             mergedIntoExistingThread: result.mergedIntoExistingThread,
             matchStrategy: result.matchStrategy,
           });
@@ -376,6 +405,41 @@ export async function registerInboundWebhookRoutes(
         matchedMessageId: primary.messageId,
         detail: `ingested:${primary.matchStrategy}`,
       });
+
+      // V2.23: Fire-and-forget real-time outbound webhook push for all newly ingested matched mailboxes
+      if (inboundMailNotifier) {
+        const ingestedByScope = new Map(ingestedResults.map((item) => [item.scopeKey, item]));
+        const notifiedMailboxes = new Set<string>();
+        for (const rec of matchedRecipients) {
+          // V2.23 P2-5: Never wake disabled or revoked Bots via outbound webhook
+          if (rec.botDisabledOrRevoked) continue;
+          const scopeKey = `${rec.scope.tenantId}::${rec.scope.legalEntityId}::${rec.scope.projectId}`;
+          const ingested = ingestedByScope.get(scopeKey);
+          if (!ingested) continue;
+          const normalizedMailbox = rec.recipientMailbox.trim().toLowerCase();
+          if (!normalizedMailbox || notifiedMailboxes.has(normalizedMailbox)) continue;
+          notifiedMailboxes.add(normalizedMailbox);
+          try {
+            inboundMailNotifier.notifyMailReceived({
+              mailbox: normalizedMailbox,
+              botId: rec.bot?.record.id ?? null,
+              threadId: ingested.threadId,
+              messageId: ingested.messageId,
+              rfcMessageId: email.rfcMessageId ?? null,
+              from: email.fromEmail,
+              fromDisplayName: email.fromName,
+              subject: email.subject,
+              receivedAtIso: email.createdAtIso,
+              attachmentCount: email.attachments.length,
+              channel: 'resend_inbound',
+              verificationLevel: ingested.verificationLevel,
+              auditScope: rec.scope,
+            });
+          } catch {
+            // Never block or fail Resend inbound HTTP 200 on outbound webhook errors
+          }
+        }
+      }
 
       return reply.code(200).send({
         ok: true,

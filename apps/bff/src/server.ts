@@ -22,6 +22,10 @@ import {
 import { registerMailRoutes } from './routes/mail';
 import { InMemoryTransactionalStore } from './store/in-memory-store';
 import type { BffStore } from './store/types';
+import {
+  InboundMailWebhookDispatcher,
+  type InboundMailWebhookDispatcherOptions,
+} from './webhooks/inbound-mail-notifier';
 
 export interface CreateBffServerOptions {
   store?: BffStore;
@@ -32,6 +36,8 @@ export interface CreateBffServerOptions {
   aiFetchImpl?: typeof fetch;
   /** Optional V2.3 inbound webhook configuration (Resend Receiving + Svix HMAC-SHA256) */
   inboundWebhook?: InboundWebhookConfig;
+  /** Optional V2.23 per-mailbox real-time outbound webhook push dispatcher or options */
+  inboundMailNotifier?: InboundMailWebhookDispatcher | InboundMailWebhookDispatcherOptions;
   /** V2.15: Max allowed attachment download bytes (default 25 MiB = 26214400) */
   maxAttachmentDownloadBytes?: number;
   /** V2.15: Per-(tenantId, principalId) sliding-window attachment download limit per minute (default 60) */
@@ -45,6 +51,7 @@ export interface BffServerContext {
   app: FastifyInstance;
   store: BffStore;
   kernel: SelfHostedMailKernelAdapter;
+  inboundMailNotifier?: InboundMailWebhookDispatcher;
 }
 
 /**
@@ -63,6 +70,15 @@ export async function createBffServer(
 ): Promise<BffServerContext> {
   const store = options.store ?? new InMemoryTransactionalStore();
   const kernel = options.kernel ?? new InMemoryStalwartAdapter();
+  const inboundMailNotifier =
+    options.inboundMailNotifier instanceof InboundMailWebhookDispatcher
+      ? options.inboundMailNotifier
+      : options.inboundMailNotifier
+        ? new InboundMailWebhookDispatcher({
+            ...options.inboundMailNotifier,
+            store: options.inboundMailNotifier.store ?? store,
+          })
+        : undefined;
   const validatedHostAssertionKeys = options.security
     ? validateHostAssertionKeyConfig(options.security)
     : {};
@@ -84,6 +100,12 @@ export async function createBffServer(
   const app = Fastify({
     logger: options.logger ?? false,
   });
+
+  if (inboundMailNotifier) {
+    app.addHook('onClose', async () => {
+      inboundMailNotifier.close();
+    });
+  }
 
   await app.register(cookie);
 
@@ -147,12 +169,14 @@ export async function createBffServer(
     maxAttachmentDownloadBytes: options.maxAttachmentDownloadBytes,
     attachmentDownloadRateLimitPerMin: options.attachmentDownloadRateLimitPerMin,
     idempotencyInProgressTtlMs: options.idempotencyInProgressTtlMs,
+    inboundMailNotifier,
   });
   registerCalendarRoutes(app, {
     store,
     kernel,
     security,
     idempotencyInProgressTtlMs: options.idempotencyInProgressTtlMs,
+    inboundMailNotifier,
   });
   registerContactsRoutes(app, { store, security });
   registerEnterpriseRoutes(app, { store, security });
@@ -169,9 +193,19 @@ export async function createBffServer(
     maxAttachmentDownloadBytes: options.maxAttachmentDownloadBytes,
     attachmentDownloadRateLimitPerMin: options.attachmentDownloadRateLimitPerMin,
     idempotencyInProgressTtlMs: options.idempotencyInProgressTtlMs,
+    inboundMailNotifier,
   });
   registerAiRoutes(app, { store, security, fetchImpl: options.aiFetchImpl });
-  await registerInboundWebhookRoutes(app, { store, config: options.inboundWebhook });
+  await registerInboundWebhookRoutes(app, {
+    store,
+    config: options.inboundWebhook,
+    inboundMailNotifier,
+  });
 
-  return { app, store, kernel };
+  return {
+    app,
+    store,
+    kernel,
+    ...(inboundMailNotifier ? { inboundMailNotifier } : {}),
+  };
 }

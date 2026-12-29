@@ -71,6 +71,7 @@ import {
   type LocalInternalDeliveryCheckMeta,
 } from '../utils/inbound-verification';
 import { isThreadOwnedByBot } from './bot-gateway';
+import type { InboundMailWebhookDispatcher } from '../webhooks/inbound-mail-notifier';
 
 export {
   ATTACHMENT_DOWNLOAD_CSP_HEADER,
@@ -137,6 +138,7 @@ export interface MailRouteDeps {
   maxAttachmentDownloadBytes?: number;
   attachmentDownloadRateLimitPerMin?: number;
   idempotencyInProgressTtlMs?: number;
+  inboundMailNotifier?: InboundMailWebhookDispatcher;
 }
 
 const HIGH_RISK_HOLD_REGEX = /(留货|排产|先留两台|锁货|确认下单|正式下单|同意留货)/;
@@ -514,6 +516,7 @@ export async function syncInboundMessagesFromKernel(
   kernel: SelfHostedMailKernelAdapter,
   scope: IsolationScope,
   mailboxAddress: string,
+  inboundMailNotifier?: InboundMailWebhookDispatcher,
 ): Promise<void> {
   let inbound: Awaited<ReturnType<SelfHostedMailKernelAdapter['listInboundMessages']>>;
   try {
@@ -631,11 +634,51 @@ export async function syncInboundMessagesFromKernel(
     });
 
     await store.markInboundMessageSynced(scope, msg.rfc822MessageId);
+
+    // V2.23: Stalwart JMAP fallback push (deduped by rfcMessageId if already pushed via Resend/internal send)
+    const normalizedMailbox = mailboxAddress.trim().toLowerCase();
+    if (
+      inboundMailNotifier?.hasMailbox(normalizedMailbox) &&
+      normalizedFromEmail !== normalizedMailbox
+    ) {
+      let recipientBotId: string | null = null;
+      try {
+        const resolved = await store.findActiveInternalSenderByEmailInLegalEntity(
+          scope.tenantId,
+          scope.legalEntityId,
+          normalizedMailbox,
+        );
+        if (resolved?.kind === 'bot') {
+          recipientBotId = resolved.bot.record.id;
+        }
+      } catch {
+        // Best-effort lookup only
+      }
+      try {
+        inboundMailNotifier.notifyMailReceived({
+          mailbox: normalizedMailbox,
+          botId: recipientBotId,
+          threadId: newThread.id,
+          messageId: msg.id,
+          rfcMessageId: msg.rfc822MessageId,
+          from: normalizedFromEmail,
+          fromDisplayName: resolvedFromName,
+          subject: msg.subject,
+          receivedAtIso: msg.sentAtIso,
+          attachmentCount: msg.attachments.length,
+          channel: 'stalwart_jmap_sync',
+          verificationLevel,
+          auditScope: scope,
+        });
+      } catch {
+        // Non-blocking best-effort
+      }
+    }
   }
 }
 
 export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): void {
-  const { store, kernel, security, idempotencyInProgressTtlMs } = deps;
+  const { store, kernel, security, idempotencyInProgressTtlMs, inboundMailNotifier } = deps;
   const maxAttachmentDownloadBytes =
     deps.maxAttachmentDownloadBytes !== undefined
       ? (() => {
@@ -691,6 +734,7 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
         kernel,
         auth.scope,
         auth.principal.mailboxAddress,
+        inboundMailNotifier,
       );
     }
 
@@ -766,6 +810,7 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
       kernel,
       auth.scope,
       auth.principal.mailboxAddress,
+      inboundMailNotifier,
     );
 
     const thread = await store.getMailThread(auth.scope, request.params.id);
@@ -1987,6 +2032,68 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
           },
         });
 
+        // V2.23: Real-time outbound webhook push for same-domain internal delivery (non-blocking, skips self-send)
+        if (!isUnknown && inboundMailNotifier) {
+          const senderLower = senderMailbox.trim().toLowerCase();
+          const senderDomain = extractDomain(senderLower);
+          const candidateRecipients = Array.from(
+            new Set(
+              [approval.recipientEmail, ...(approval.freeze.bindingSnapshot.cc ?? [])]
+                .map((addr) => addr.trim().toLowerCase())
+                .filter(Boolean),
+            ),
+          );
+          const sentMsgId = newThread.messages[0]?.id ?? approval.freeze.actionId;
+          for (const recipient of candidateRecipients) {
+            if (
+              recipient === senderLower ||
+              !senderDomain ||
+              extractDomain(recipient) !== senderDomain ||
+              !inboundMailNotifier.hasMailbox(recipient)
+            ) {
+              continue;
+            }
+            let targetBotId: string | null = null;
+            let targetAuditScope: IsolationScope = auth.scope;
+            try {
+              const resolved = await store.findActiveInternalSenderByEmailInLegalEntity(
+                auth.scope.tenantId,
+                auth.scope.legalEntityId,
+                recipient,
+              );
+              if (resolved?.kind === 'bot') {
+                targetBotId = resolved.bot.record.id;
+                targetAuditScope = {
+                  tenantId: resolved.bot.tenantId,
+                  legalEntityId: resolved.bot.legalEntityId,
+                  projectId: resolved.bot.projectId,
+                };
+              }
+            } catch {
+              // Best-effort recipient metadata lookup
+            }
+            try {
+              inboundMailNotifier.notifyMailReceived({
+                mailbox: recipient,
+                botId: targetBotId,
+                threadId: newThread.id,
+                messageId: sentMsgId,
+                rfcMessageId: rfc822MessageId,
+                from: senderLower,
+                fromDisplayName: rfc5322FromDisplay || cleanPrincipalName,
+                subject: approval.subject,
+                receivedAtIso: nowIso,
+                attachmentCount: approval.attachments.length,
+                channel: 'internal_mail',
+                verificationLevel: 'E2',
+                auditScope: targetAuditScope,
+              });
+            } catch {
+              // Never affect BFF mail send HTTP 200
+            }
+          }
+        }
+
         const sendResponse = SendMailActionResultSchema.parse({
           actions: [action],
           createdThreads: [newThread],
@@ -2477,6 +2584,29 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
         externalRecipientsStripped: true,
       },
     });
+
+    // V2.23: Real-time outbound webhook push for pure-internal forward to target active Bot
+    if (inboundMailNotifier?.hasMailbox(targetBot.record.mailbox)) {
+      try {
+        inboundMailNotifier.notifyMailReceived({
+          mailbox: targetBot.record.mailbox,
+          botId: targetBot.record.id,
+          threadId: savedThread.id,
+          messageId: internalThread.messages[0]?.id ?? savedThread.id,
+          rfcMessageId: null,
+          from: auth.principal.mailboxAddress,
+          fromDisplayName: auth.principal.name,
+          subject: internalThread.subject,
+          receivedAtIso: nowIso,
+          attachmentCount: 0,
+          channel: 'internal_forward',
+          verificationLevel: 'E2',
+          auditScope: auth.scope,
+        });
+      } catch {
+        // Non-blocking best-effort
+      }
+    }
 
     return reply.code(200).send(
       InternalForwardToBotResultSchema.parse({
