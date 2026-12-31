@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import type { BffStore, IsolationScope, ResolvedInboundRecipient } from '../store/types';
-import type { InboundMailWebhookDispatcher } from '../webhooks/inbound-mail-notifier';
+import type { DnsLookupFn, InboundMailWebhookDispatcher } from '../webhooks/inbound-mail-notifier';
 import {
   extractEmailsList,
   ResendInboundClient,
@@ -14,6 +14,12 @@ export interface InboundWebhookConfig {
   resendApiKeyFile?: string;
   resendApiBaseUrl?: string;
   fetchImpl?: typeof fetch;
+  /** Optional custom fetch for Resend attachment `download_url` in unit tests */
+  downloadFetchImpl?: typeof fetch;
+  /** Optional custom DNS lookup for deterministic SSRF/DNS-rebinding tests */
+  dnsLookup?: DnsLookupFn;
+  /** Code-only test escape hatch allowing loopback HTTP mock servers in unit tests */
+  allowUnsafeLoopbackForTest?: boolean;
   timeoutMs?: number;
   nowSecProvider?: () => number;
 }
@@ -21,6 +27,7 @@ export interface InboundWebhookConfig {
 export interface InboundWebhookRouteDeps {
   store: BffStore;
   config?: InboundWebhookConfig;
+  resendInboundClient?: ResendInboundClient;
   inboundMailNotifier?: InboundMailWebhookDispatcher;
 }
 
@@ -104,13 +111,18 @@ export async function registerInboundWebhookRoutes(
 ): Promise<void> {
   const { store, config, inboundMailNotifier } = deps;
 
-  const inboundClient = new ResendInboundClient({
-    apiKey: config?.resendApiKey,
-    apiKeyFile: config?.resendApiKeyFile,
-    baseUrl: config?.resendApiBaseUrl,
-    fetchImpl: config?.fetchImpl,
-    timeoutMs: config?.timeoutMs,
-  });
+  const inboundClient =
+    deps.resendInboundClient ??
+    new ResendInboundClient({
+      apiKey: config?.resendApiKey,
+      apiKeyFile: config?.resendApiKeyFile,
+      baseUrl: config?.resendApiBaseUrl,
+      fetchImpl: config?.fetchImpl,
+      downloadFetchImpl: config?.downloadFetchImpl,
+      dnsLookup: config?.dnsLookup,
+      allowUnsafeLoopbackForTest: config?.allowUnsafeLoopbackForTest,
+      timeoutMs: config?.timeoutMs,
+    });
 
   await app.register(async function resendInboundWebhookPlugin(instance) {
     // Scoped strictly to this encapsulated plugin: preserve exact raw string for Svix HMAC verification

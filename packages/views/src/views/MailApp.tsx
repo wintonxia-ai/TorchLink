@@ -26,6 +26,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Download,
   FileEdit,
   FileText,
   FolderUp,
@@ -697,6 +698,69 @@ export function MailApp({ refreshSignal = 0 }: MailAppProps) {
       quotedText: quoted,
       attachments: mode === 'forward' ? lastMsg?.attachments || [] : [],
     });
+  };
+
+  const [downloadingAttachmentKey, setDownloadingAttachmentKey] = useState<string | null>(null);
+
+  const handleDownloadAttachment = async (
+    thread: MailThread,
+    msg: MailMessage,
+    att: MailAttachment,
+  ) => {
+    const key = `${msg.id}::${att.id}`;
+    if (downloadingAttachmentKey === key) return;
+    setLocalError(null);
+    setDownloadingAttachmentKey(key);
+    try {
+      if (typeof adapter.fetchAttachmentContentStream === 'function') {
+        const res = await adapter.fetchAttachmentContentStream(thread.id, msg.id, att.id);
+        const chunks: ArrayBuffer[] = [];
+        if (res.stream) {
+          const reader = res.stream.getReader();
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value && value.byteLength > 0) {
+                const copy = new Uint8Array(value.byteLength);
+                copy.set(value);
+                chunks.push(copy.buffer);
+              }
+            }
+          } finally {
+            reader.releaseLock();
+          }
+        }
+        const blob = new Blob(chunks, {
+          type: res.contentType || 'application/octet-stream',
+        });
+        const objectUrl = URL.createObjectURL(blob);
+        try {
+          const anchor = document.createElement('a');
+          anchor.href = objectUrl;
+          anchor.download = att.name || 'attachment';
+          anchor.rel = 'noopener noreferrer';
+          document.body.appendChild(anchor);
+          anchor.click();
+          anchor.remove();
+        } finally {
+          setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+        }
+      } else if (typeof adapter.getMailAttachmentContentUrl === 'function') {
+        const url = adapter.getMailAttachmentContentUrl(thread.id, msg.id, att.id);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = att.name || 'attachment';
+        anchor.rel = 'noopener noreferrer';
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+      }
+    } catch (err) {
+      setLocalError(formatActionErrorMessage(err, `下载附件「${att.name}」失败`));
+    } finally {
+      setDownloadingAttachmentKey((prev) => (prev === key ? null : prev));
+    }
   };
 
   const handleHostMailAction = async (
@@ -1706,35 +1770,58 @@ export function MailApp({ refreshSignal = 0 }: MailAppProps) {
                   <SandboxedMailBody message={msg} />
                   {msg.attachments.length > 0 && (
                     <div className="mt-3 flex flex-wrap gap-2">
-                      {msg.attachments.map((att) => (
-                        <span
-                          key={att.id}
-                          className="inline-flex items-center gap-1.5 rounded-[10px] border border-[var(--border)] bg-[var(--muted)] px-2.5 py-1 text-xs font-medium text-[var(--foreground)]"
-                        >
-                          <Paperclip className="w-3.5 h-3.5 text-[var(--faint-foreground)] shrink-0" />
-                          <span>
-                            {att.name} ({att.sizeLabel})
+                      {msg.attachments.map((att) => {
+                        const canDownloadAttachment =
+                          adapter.mode === 'http' &&
+                          typeof adapter.getMailAttachmentContentUrl === 'function' &&
+                          att.source !== 'sample' &&
+                          (typeof att.downloadable === 'boolean'
+                            ? att.downloadable
+                            : Boolean(att.blobId) ||
+                              (att.source === 'resend' && Boolean(att.resendEmailId)));
+                        const downloadKey = `${msg.id}::${att.id}`;
+                        return (
+                          <span
+                            key={att.id}
+                            className="inline-flex items-center gap-1.5 rounded-[10px] border border-[var(--border)] bg-[var(--muted)] px-2.5 py-1 text-xs font-medium text-[var(--foreground)]"
+                          >
+                            <Paperclip className="w-3.5 h-3.5 text-[var(--faint-foreground)] shrink-0" />
+                            <span>
+                              {att.name} ({att.sizeLabel})
+                            </span>
+                            {canDownloadAttachment && (
+                              <button
+                                type="button"
+                                disabled={downloadingAttachmentKey === downloadKey}
+                                data-testid={`mail-action-download-attachment-${att.id}`}
+                                onClick={() => void handleDownloadAttachment(activeThread, msg, att)}
+                                className="ml-1 inline-flex items-center gap-1 rounded-[6px] border border-[var(--input)] bg-[var(--card)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--foreground)] hover:bg-[var(--secondary)] disabled:opacity-50 whitespace-nowrap shrink-0"
+                              >
+                                <Download className="w-3 h-3 text-[var(--primary)] shrink-0" />
+                                {downloadingAttachmentKey === downloadKey ? '下载中…' : '下载'}
+                              </button>
+                            )}
+                            {canEmitHostActions && hostCapabilities?.saveAttachment === true && (
+                              <button
+                                type="button"
+                                data-testid={`mail-action-save-attachment-${att.id}`}
+                                onClick={() =>
+                                  void handleHostMailAction(
+                                    'mail.saveAttachment',
+                                    activeThread,
+                                    msg,
+                                    att,
+                                  )
+                                }
+                                className="ml-1 inline-flex items-center gap-1 rounded-[6px] border border-[var(--input)] bg-[var(--card)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--foreground)] hover:bg-[var(--secondary)] whitespace-nowrap shrink-0"
+                              >
+                                <FolderUp className="w-3 h-3 text-[var(--tone-gold)] shrink-0" />
+                                存微盘
+                              </button>
+                            )}
                           </span>
-                          {canEmitHostActions && hostCapabilities?.saveAttachment === true && (
-                            <button
-                              type="button"
-                              data-testid={`mail-action-save-attachment-${att.id}`}
-                              onClick={() =>
-                                void handleHostMailAction(
-                                  'mail.saveAttachment',
-                                  activeThread,
-                                  msg,
-                                  att,
-                                )
-                              }
-                              className="ml-1 inline-flex items-center gap-1 rounded-[6px] border border-[var(--input)] bg-[var(--card)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--foreground)] hover:bg-[var(--secondary)] whitespace-nowrap shrink-0"
-                            >
-                              <FolderUp className="w-3 h-3 text-[var(--tone-gold)] shrink-0" />
-                              存微盘
-                            </button>
-                          )}
-                        </span>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </article>

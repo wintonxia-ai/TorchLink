@@ -225,6 +225,18 @@ export interface DataAdapter {
     messageId: string,
     attachmentId: string,
   ): string;
+  fetchAttachmentContentStream?(
+    threadId: string,
+    messageId: string,
+    attachmentId: string,
+    options?: { signal?: AbortSignal; headers?: Record<string, string> },
+  ): Promise<{
+    stream: ReadableStream<Uint8Array> | null;
+    contentType: string;
+    contentDisposition: string | null;
+    sha256: string | null;
+    status: number;
+  }>;
 
   // 21. V2.16: Batch RFC 5545/6047 ICS Calendar Invitations & RSVP Tracking
   previewCalendarInvitation?(

@@ -38,3 +38,7 @@ export {
   resolveSafeAttachmentMimeType,
   sanitizeAttachmentMimeType,
 } from './routes/mail';
+export {
+  formatAttachmentSizeLabel,
+  isValidResendProviderId,
+} from './utils/attachment-security';

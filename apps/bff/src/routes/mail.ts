@@ -1,9 +1,4 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { Transform } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
@@ -45,19 +40,20 @@ import {
   type SecurityOptions,
 } from '../auth/security';
 import { processInboundCalendarReplies } from '../calendar/invitation-service';
-import {
-  KernelBlobDownloadError,
-  type SelfHostedMailKernelAdapter,
-} from '../kernel/types';
+import type { SelfHostedMailKernelAdapter } from '../kernel/types';
 import type { BffStore, BotEntity, IsolationScope, StoredDraftRecord } from '../store/types';
 import { sanitizePerVendorOverrides } from '../store/draft-meta';
+import {
+  enrichThreadAttachmentsDownloadable,
+  resolveHistoricalResendEmailIdsForThreads,
+  streamAuthorizedAttachmentReply,
+} from '../utils/attachment-download';
 import {
   ATTACHMENT_DOWNLOAD_CSP_HEADER,
   buildSafeContentDisposition,
   createAttachmentDownloadRateLimiter,
   DEFAULT_ATTACHMENT_DOWNLOAD_RATE_LIMIT_PER_MIN,
   DEFAULT_MAX_ATTACHMENT_DOWNLOAD_BYTES,
-  HEX_SHA256_RE,
   isAttachmentDownloadable,
   MAX_ATTACHMENT_RATE_WINDOW_ENTRIES,
   resolveSafeAttachmentMimeType,
@@ -72,6 +68,7 @@ import {
 } from '../utils/inbound-verification';
 import { isThreadOwnedByBot } from './bot-gateway';
 import type { InboundMailWebhookDispatcher } from '../webhooks/inbound-mail-notifier';
+import type { ResendInboundClient } from '../webhooks/resend-inbound-client';
 
 export {
   ATTACHMENT_DOWNLOAD_CSP_HEADER,
@@ -135,6 +132,7 @@ export interface MailRouteDeps {
   store: BffStore;
   kernel: SelfHostedMailKernelAdapter;
   security: SecurityOptions;
+  resendInboundClient?: ResendInboundClient;
   maxAttachmentDownloadBytes?: number;
   attachmentDownloadRateLimitPerMin?: number;
   idempotencyInProgressTtlMs?: number;
@@ -678,7 +676,15 @@ export async function syncInboundMessagesFromKernel(
 }
 
 export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): void {
-  const { store, kernel, security, idempotencyInProgressTtlMs, inboundMailNotifier } = deps;
+  const {
+    store,
+    kernel,
+    security,
+    resendInboundClient,
+    idempotencyInProgressTtlMs,
+    inboundMailNotifier,
+  } = deps;
+  const isResendDownloadEnabled = () => Boolean(resendInboundClient?.hasConfiguredApiKey());
   const maxAttachmentDownloadBytes =
     deps.maxAttachmentDownloadBytes !== undefined
       ? (() => {
@@ -796,7 +802,18 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
       return true;
     });
 
-    return reply.code(200).send(z.array(MailThreadSchema).parse(filtered));
+    const resendDownloadEnabled = isResendDownloadEnabled();
+    const historicalResendEmailIds = await resolveHistoricalResendEmailIdsForThreads(
+      store,
+      auth.scope,
+      filtered,
+      resendInboundClient,
+    );
+    const enrichedThreads = filtered.map((t) =>
+      enrichThreadAttachmentsDownloadable(t, historicalResendEmailIds, resendDownloadEnabled),
+    );
+
+    return reply.code(200).send(z.array(MailThreadSchema).parse(enrichedThreads));
   });
 
   // 4b. GET /api/v1/mail/threads/:id (V2.15: mailbox-level visibility isolation + updatedAt/revision)
@@ -824,8 +841,20 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
         message: '当前账号无权查看其他成员的个人邮件会话',
       });
     }
+    const resendDownloadEnabled = isResendDownloadEnabled();
+    const historicalResendEmailIds = await resolveHistoricalResendEmailIdsForThreads(
+      store,
+      auth.scope,
+      [thread],
+      resendInboundClient,
+    );
+    const enrichedWithDownloadable = enrichThreadAttachmentsDownloadable(
+      thread,
+      historicalResendEmailIds,
+      resendDownloadEnabled,
+    );
     const enriched: MailThread = {
-      ...thread,
+      ...enrichedWithDownloadable,
       updatedAt: resolveThreadUpdatedAt(thread),
       revision: computeThreadRevision(thread),
     };
@@ -880,6 +909,15 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
         thread.verifyLabel === '本企业成员' ||
         thread.verifyLabel === '本企业内部 Bot';
 
+      const resendDownloadEnabled = isResendDownloadEnabled();
+      const historicalResendEmailIds = await resolveHistoricalResendEmailIdsForThreads(
+        store,
+        auth.scope,
+        [thread],
+        resendInboundClient,
+      );
+      const fallbackResendEmailId = historicalResendEmailIds.get(message.id);
+
       const refPayload = MailMessageRefSchema.parse({
         threadId: thread.id,
         messageId: message.id,
@@ -898,7 +936,10 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
           sizeLabel: att.sizeLabel,
           ...(typeof att.sizeBytes === 'number' ? { sizeBytes: att.sizeBytes } : {}),
           sha256: att.sha256,
-          downloadable: isAttachmentDownloadable(att),
+          downloadable: isAttachmentDownloadable(att, {
+            resendEmailId: fallbackResendEmailId,
+            resendDownloadEnabled,
+          }),
         })),
         updatedAt,
         revision,
@@ -911,6 +952,7 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
 
   // 4b-v215-att. GET /api/v1/mail/threads/:threadId/messages/:messageId/attachments/:attachmentId/content
   // Authorized streaming attachment download (ZERO DB migration, ZERO JMAP sync, strict mailbox isolation & MIME hardening)
+  // V2.24: Supports BOTH Stalwart JMAP blobs AND Resend external inbound attachments (new + historical backfill).
   app.get<{ Params: { threadId: string; messageId: string; attachmentId: string } }>(
     '/api/v1/mail/threads/:threadId/messages/:messageId/attachments/:attachmentId/content',
     async (request, reply) => {
@@ -966,156 +1008,147 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
         });
       }
 
-      if (!isAttachmentDownloadable(attachment)) {
-        return reply.code(409).send({
-          code: '409_CONFLICT',
-          reason: 'attachment_not_downloadable',
-          message: '该附件缺少有效的邮局内核 Blob 实体（如示例/无实体附件），无法下载原始内容',
-        });
-      }
-
-      if (
-        typeof attachment.sizeBytes === 'number' &&
-        attachment.sizeBytes > maxAttachmentDownloadBytes
-      ) {
-        return reply.code(413).send({
-          code: 'HTTP_ERROR',
-          reason: 'attachment_too_large',
-          message: `附件大小 (${attachment.sizeBytes} 字节) 超过允许下载上限 (${maxAttachmentDownloadBytes} 字节)`,
-        });
-      }
-
       const downloadMailbox = await resolveAttachmentDownloadMailbox(store, auth, thread);
-      try {
-        const blob = await kernel.downloadBlob({
-          mailboxAddress: downloadMailbox,
-          blobId: attachment.blobId!,
-          name: attachment.name,
-          contentType: attachment.contentType,
-          maxBytes: maxAttachmentDownloadBytes,
-        });
+      return streamAuthorizedAttachmentReply({
+        reply,
+        store,
+        kernel,
+        resendInboundClient,
+        scope: auth.scope,
+        mailboxAddress: downloadMailbox,
+        thread,
+        message,
+        attachment,
+        maxAttachmentDownloadBytes,
+        requireSha256Header: false,
+        includeBlockedByInErrors: false,
+        tempFilePrefix: 'torchlink-att',
+      });
+    },
+  );
 
-        const safeMime = resolveSafeAttachmentMimeType(
-          attachment.contentType,
-          blob.contentType,
-          attachment.name,
-        );
-        const contentDisposition = buildSafeContentDisposition(attachment.name);
-        const applyAttachmentSecurityHeaders = (contentLength?: number) => {
-          reply.header('Content-Type', safeMime);
-          reply.header('Content-Disposition', contentDisposition);
-          reply.header('X-Content-Type-Options', 'nosniff');
-          reply.header('Content-Security-Policy', ATTACHMENT_DOWNLOAD_CSP_HEADER);
-          reply.header('Cache-Control', 'private, no-store');
-          if (typeof contentLength === 'number' && Number.isSafeInteger(contentLength) && contentLength >= 0) {
-            reply.header('Content-Length', String(contentLength));
-          }
-          if (HEX_SHA256_RE.test(attachment.sha256)) {
-            reply.header('X-TorchLink-Attachment-Sha256', attachment.sha256.toLowerCase());
-          }
-        };
+  // 4b-v224-att. GET /api/v1/mail/messages/:messageId/attachments/:attachmentId/content
+  // Companion Web attachment download route (optional ?threadId=...), enforcing identical mailbox-level visibility
+  // isolation (zero existence oracle), rate limiting, MIME hardening, and JMAP + Resend dual-source streaming.
+  app.get<{
+    Params: { messageId: string; attachmentId: string };
+    Querystring: { threadId?: string };
+  }>(
+    '/api/v1/mail/messages/:messageId/attachments/:attachmentId/content',
+    async (request, reply) => {
+      const auth = await authenticateRequest(request, reply, store, security);
+      if (!auth) return;
+      if (forbidOpsAdminSensitiveRead(auth, reply, '邮件附件字节流下载')) return;
 
-        // V2.15 P1-1 Case 1: Known valid Content-Length <= maxBytes -> direct O(1)-memory streaming passthrough!
-        if (
-          typeof blob.contentLength === 'number' &&
-          Number.isSafeInteger(blob.contentLength) &&
-          blob.contentLength >= 0 &&
-          blob.contentLength <= maxAttachmentDownloadBytes
-        ) {
-          applyAttachmentSecurityHeaders(blob.contentLength);
-          blob.stream.once('error', () => {
-            blob.abort();
-            if (!reply.raw.destroyed) {
-              reply.raw.destroy();
-            }
-          });
-          reply.raw.once('close', () => {
-            if (!reply.raw.writableEnded) {
-              blob.abort();
-            }
-          });
-          return reply.code(200).send(blob.stream);
-        }
-
-        // V2.15 P1-1 Case 2: Unknown length (chunked upstream without Content-Length) -> stream into
-        // bounded temp file (~64 KiB constant RAM), abort + unlink + return clean JSON 413 on overflow,
-        // otherwise stream back from temp file and guarantee idempotent unlink cleanup.
-        const tempPath = path.join(
-          os.tmpdir(),
-          `torchlink-att-${Date.now()}-${crypto.randomBytes(8).toString('hex')}.tmp`,
-        );
-        let tempUnlinked = false;
-        const unlinkTempFile = () => {
-          if (tempUnlinked) return;
-          tempUnlinked = true;
-          void fs.promises.unlink(tempPath).catch(() => {});
-        };
-
-        let streamedBytes = 0;
-        const writeStream = fs.createWriteStream(tempPath, { mode: 0o600 });
-        const byteCounter = new Transform({
-          transform(chunk, _encoding, callback) {
-            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-            streamedBytes += buf.byteLength;
-            if (streamedBytes > maxAttachmentDownloadBytes) {
-              blob.abort();
-              callback(
-                new KernelBlobDownloadError(
-                  'blob_too_large',
-                  413,
-                  'attachment_too_large',
-                  `附件流式读取字节数超过允许下载上限 (${maxAttachmentDownloadBytes} 字节)`,
-                ),
-              );
-              return;
-            }
-            callback(null, buf);
-          },
-        });
-
-        try {
-          await pipeline(blob.stream, byteCounter, writeStream);
-        } catch (streamErr) {
-          blob.abort();
-          writeStream.destroy();
-          await fs.promises.unlink(tempPath).catch(() => {});
-          tempUnlinked = true;
-          throw streamErr;
-        }
-
-        applyAttachmentSecurityHeaders(streamedBytes);
-        const readStream = fs.createReadStream(tempPath);
-        readStream.once('close', unlinkTempFile);
-        readStream.once('error', () => {
-          readStream.destroy();
-          unlinkTempFile();
-        });
-        reply.raw.once('close', () => {
-          if (!readStream.destroyed) {
-            readStream.destroy();
-          }
-          unlinkTempFile();
-        });
-        return reply.code(200).send(readStream);
-      } catch (err) {
-        if (err instanceof KernelBlobDownloadError) {
-          return reply.code(err.httpStatus).send({
-            code:
-              err.httpStatus === 403
-                ? '403_FORBIDDEN'
-                : err.httpStatus === 409
-                  ? '409_CONFLICT'
-                  : 'HTTP_ERROR',
-            reason: err.reason,
-            message: err.message,
-          });
-        }
-        return reply.code(502).send({
+      const rateCheck = checkAttachmentDownloadRateLimit(
+        auth.scope.tenantId,
+        auth.principal.principal_id,
+      );
+      if (!rateCheck.allowed) {
+        reply.header('Retry-After', String(rateCheck.retryAfterSec));
+        return reply.code(429).send({
           code: 'HTTP_ERROR',
-          reason: 'attachment_upstream_error',
-          message: `附件下载失败：${err instanceof Error ? err.message : 'upstream error'}`,
+          reason: 'rate_limit_exceeded',
+          message: `附件下载请求过于频繁，请在 ${rateCheck.retryAfterSec} 秒后重试`,
         });
       }
+
+      const messageId = request.params.messageId?.trim() ?? '';
+      const attachmentId = request.params.attachmentId?.trim() ?? '';
+      const requestedThreadId = request.query.threadId?.trim() || undefined;
+      if (!messageId || !attachmentId) {
+        return reply.code(400).send({
+          code: 'HTTP_ERROR',
+          message: '缺少必填路径参数 messageId 或 attachmentId',
+        });
+      }
+
+      let targetThread: MailThread | undefined;
+      let targetMessage: MailMessage | undefined;
+      let targetAttachment: MailMessage['attachments'][number] | undefined;
+
+      if (requestedThreadId) {
+        const thread = await store.getMailThread(auth.scope, requestedThreadId);
+        if (!thread) {
+          return reply.code(404).send({
+            code: 'HTTP_ERROR',
+            reason: 'thread_not_found',
+            message: '未在当前工作空间找到指定邮件会话',
+          });
+        }
+        if (!(await canPrincipalAccessThread(store, auth, thread))) {
+          return reply.code(403).send({
+            code: '403_FORBIDDEN',
+            reason: 'mailbox_access_forbidden',
+            message: '当前账号无权下载其他成员的个人邮件附件',
+          });
+        }
+        targetThread = thread;
+        targetMessage = thread.messages.find((m) => m.id === messageId);
+        if (!targetMessage) {
+          return reply.code(404).send({
+            code: 'HTTP_ERROR',
+            reason: 'message_not_found',
+            message: '未在该会话中找到指定邮件消息',
+          });
+        }
+        targetAttachment = targetMessage.attachments.find((a) => a.id === attachmentId);
+        if (!targetAttachment) {
+          return reply.code(404).send({
+            code: 'HTTP_ERROR',
+            reason: 'attachment_not_found',
+            message: '未在该邮件消息中找到指定附件',
+          });
+        }
+      } else {
+        // Zero existence oracle: filter to caller-accessible threads ONLY before inspecting messageId/attachmentId!
+        const [allThreads, scopedBots] = await Promise.all([
+          store.listMailThreads(auth.scope),
+          store.listBots(auth.scope),
+        ]);
+        let fallbackMessageFound = false;
+        for (const thread of allThreads) {
+          if (!(await canPrincipalAccessThread(store, auth, thread, scopedBots))) {
+            continue;
+          }
+          const msg = thread.messages.find((m) => m.id === messageId);
+          if (!msg) continue;
+          const att = msg.attachments.find((a) => a.id === attachmentId);
+          if (att) {
+            targetThread = thread;
+            targetMessage = msg;
+            targetAttachment = att;
+            break;
+          }
+          fallbackMessageFound = true;
+        }
+        if (!targetThread || !targetMessage || !targetAttachment) {
+          return reply.code(404).send({
+            code: 'HTTP_ERROR',
+            reason: fallbackMessageFound ? 'attachment_not_found' : 'message_not_found',
+            message: fallbackMessageFound
+              ? '未在该邮件消息中找到指定附件'
+              : '未在当前账号可访问的邮件会话中找到指定消息或附件',
+          });
+        }
+      }
+
+      const downloadMailbox = await resolveAttachmentDownloadMailbox(store, auth, targetThread);
+      return streamAuthorizedAttachmentReply({
+        reply,
+        store,
+        kernel,
+        resendInboundClient,
+        scope: auth.scope,
+        mailboxAddress: downloadMailbox,
+        thread: targetThread,
+        message: targetMessage,
+        attachment: targetAttachment,
+        maxAttachmentDownloadBytes,
+        requireSha256Header: false,
+        includeBlockedByInErrors: false,
+        tempFilePrefix: 'torchlink-att',
+      });
     },
   );
 

@@ -1,9 +1,4 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { Transform } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
@@ -49,7 +44,7 @@ import {
   zonedWallClockToUtcMs,
   type RealBusyBlock,
 } from '../calendar/invitation-service';
-import { KernelBlobDownloadError, type SelfHostedMailKernelAdapter } from '../kernel/types';
+import type { SelfHostedMailKernelAdapter } from '../kernel/types';
 import type {
   BffStore,
   BotEntity,
@@ -58,14 +53,15 @@ import type {
   StoredDraftRecord,
 } from '../store/types';
 import {
-  ATTACHMENT_DOWNLOAD_CSP_HEADER,
-  buildSafeContentDisposition,
+  resolveHistoricalResendEmailIdsForThreads,
+  streamAuthorizedAttachmentReply,
+} from '../utils/attachment-download';
+import {
   createAttachmentDownloadRateLimiter,
   DEFAULT_ATTACHMENT_DOWNLOAD_RATE_LIMIT_PER_MIN,
   DEFAULT_MAX_ATTACHMENT_DOWNLOAD_BYTES,
   HEX_SHA256_RE,
   isAttachmentDownloadable,
-  resolveSafeAttachmentMimeType,
 } from '../utils/attachment-security';
 import { extractPlainTextFromHtml, sanitizeOutgoingHtml } from '../utils/html-text-extractor';
 import {
@@ -80,11 +76,14 @@ import {
   sanitizeReferencesHeaderList,
 } from '../utils/mail-header-security';
 import type { InboundMailWebhookDispatcher } from '../webhooks/inbound-mail-notifier';
+import type { ResendInboundClient } from '../webhooks/resend-inbound-client';
 
 export interface BotGatewayRouteDeps {
   store: BffStore;
   kernel: SelfHostedMailKernelAdapter;
   security: SecurityOptions;
+  /** V2.24: Optional shared Resend Receiving inbound client for external inbound attachment download */
+  resendInboundClient?: ResendInboundClient;
   /** V2.20: Max allowed attachment download bytes (reuses BFF_MAX_ATTACHMENT_DOWNLOAD_BYTES, default 25 MiB) */
   maxAttachmentDownloadBytes?: number;
   /** V2.20: Bounded per-Bot sliding-window attachment download limit per minute (default 60) */
@@ -1109,7 +1108,15 @@ async function syncBotInboundMessagesBestEffort(
 }
 
 export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayRouteDeps): void {
-  const { store, kernel, security, idempotencyInProgressTtlMs, inboundMailNotifier } = deps;
+  const {
+    store,
+    kernel,
+    security,
+    resendInboundClient,
+    idempotencyInProgressTtlMs,
+    inboundMailNotifier,
+  } = deps;
+  const isResendDownloadEnabled = () => Boolean(resendInboundClient?.hasConfiguredApiKey());
   // ZERO hardcoded fallback secret — missing secret fails closed in legacy shared-secret mode!
   const configuredBotGatewaySecret = security.botGatewaySharedSecret?.trim() || '';
   const isAutoSendLockedOnBoot = (): boolean =>
@@ -1443,9 +1450,18 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
             ? matchedDraftRecords.slice(0, limit).map((rec) => rec.draft)
             : [];
 
+      const resendDownloadEnabled = isResendDownloadEnabled();
+      const historicalResendEmailIds = await resolveHistoricalResendEmailIdsForThreads(
+        store,
+        botScope,
+        pagedThreads,
+        resendInboundClient,
+      );
+
       const threadItems = pagedThreads.map((t) => {
-        const threadAttachments = t.messages.flatMap((m) =>
-          m.attachments.map((att) => ({
+        const threadAttachments = t.messages.flatMap((m) => {
+          const fallbackResendEmailId = historicalResendEmailIds.get(m.id);
+          return m.attachments.map((att) => ({
             threadId: t.id,
             messageId: m.id,
             attachmentId: att.id,
@@ -1453,9 +1469,12 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
             contentType: att.contentType,
             sizeBytes: typeof att.sizeBytes === 'number' ? att.sizeBytes : null,
             sizeLabel: att.sizeLabel,
-            downloadable: isAttachmentDownloadable(att),
-          })),
-        );
+            downloadable: isAttachmentDownloadable(att, {
+              resendEmailId: fallbackResendEmailId,
+              resendDownloadEnabled,
+            }),
+          }));
+        });
         return {
           threadId: t.id,
           folder: t.folder,
@@ -1560,6 +1579,14 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         thread.verifyLabel === '本企业成员' ||
         thread.verifyLabel === '本企业内部 Bot';
 
+      const resendDownloadEnabled = isResendDownloadEnabled();
+      const historicalResendEmailIds = await resolveHistoricalResendEmailIdsForThreads(
+        store,
+        botScope,
+        [thread],
+        resendInboundClient,
+      );
+
       return reply.code(200).send({
         allowed: true,
         action,
@@ -1591,6 +1618,7 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
             ...(thread.internalForwardMeta ? { internalForwardMeta: thread.internalForwardMeta } : {}),
             messages: thread.messages.map((m) => {
               const recipients = resolveMessageRecipients(thread, m, entity.record.mailbox);
+              const fallbackResendEmailId = historicalResendEmailIds.get(m.id);
               return {
                 id: m.id,
                 messageId: m.id,
@@ -1610,7 +1638,10 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
                   contentType: att.contentType,
                   sizeLabel: att.sizeLabel,
                   sizeBytes: typeof att.sizeBytes === 'number' ? att.sizeBytes : null,
-                  downloadable: isAttachmentDownloadable(att),
+                  downloadable: isAttachmentDownloadable(att, {
+                    resendEmailId: fallbackResendEmailId,
+                    resendDownloadEnabled,
+                  }),
                 })),
                 untrustedExternalContent: !m.outgoing,
               };
@@ -4862,59 +4893,24 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         });
       }
 
-      if (!isAttachmentDownloadable(targetAttachment)) {
-        return reply.code(409).send({
-          code: '409_CONFLICT',
-          blockedBy: 'attachment_not_downloadable',
-          reason: 'attachment_not_downloadable',
-          message: '该附件缺少有效的邮局内核 Blob 实体（如示例/无实体附件），无法下载原始内容',
-        });
-      }
-
-      if (
-        typeof targetAttachment.sizeBytes === 'number' &&
-        targetAttachment.sizeBytes > maxAttachmentDownloadBytes
-      ) {
-        return reply.code(413).send({
-          code: 'HTTP_ERROR',
-          blockedBy: 'attachment_too_large',
-          reason: 'attachment_too_large',
-          message: `附件大小 (${targetAttachment.sizeBytes} 字节) 超过允许下载上限 (${maxAttachmentDownloadBytes} 字节)`,
-        });
-      }
-
       const safeFilenameForAudit = sanitizeUntrustedExternalText(targetAttachment.name, 255);
       const botMailbox = entity.record.mailbox;
 
-      try {
-        const blob = await kernel.downloadBlob({
-          mailboxAddress: botMailbox,
-          blobId: targetAttachment.blobId!,
-          name: targetAttachment.name,
-          contentType: targetAttachment.contentType,
-          maxBytes: maxAttachmentDownloadBytes,
-        });
-
-        const safeMime = resolveSafeAttachmentMimeType(
-          targetAttachment.contentType,
-          blob.contentType,
-          targetAttachment.name,
-        );
-        const contentDisposition = buildSafeContentDisposition(targetAttachment.name);
-
-        const applySecurityHeaders = (contentLength: number, sha256Hex: string) => {
-          reply.header('Content-Type', safeMime);
-          reply.header('Content-Disposition', contentDisposition);
-          reply.header('X-Content-Type-Options', 'nosniff');
-          reply.header('Content-Security-Policy', ATTACHMENT_DOWNLOAD_CSP_HEADER);
-          reply.header('Cache-Control', 'private, no-store');
-          reply.header('Content-Length', String(contentLength));
-          if (HEX_SHA256_RE.test(sha256Hex)) {
-            reply.header('X-TorchLink-Attachment-Sha256', sha256Hex.toLowerCase());
-          }
-        };
-
-        const appendDownloadAudit = async (sizeBytes: number, sha256Hex: string) => {
+      return streamAuthorizedAttachmentReply({
+        reply,
+        store,
+        kernel,
+        resendInboundClient,
+        scope: botScope,
+        mailboxAddress: botMailbox,
+        thread: targetThread,
+        message: targetMessage,
+        attachment: targetAttachment,
+        maxAttachmentDownloadBytes,
+        requireSha256Header: true,
+        includeBlockedByInErrors: true,
+        tempFilePrefix: 'torchlink-bot-att',
+        onBeforeSendSuccess: async ({ sizeBytes, sha256Hex, safeMime, sourceKind, targetHost }) => {
           await store.appendAuditEvent({
             scope: botScope,
             actorPrincipalId: `bot:${entity.record.id}`,
@@ -4931,207 +4927,12 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
               contentType: safeMime,
               sizeBytes,
               sha256: sha256Hex.toLowerCase(),
+              sourceKind,
+              ...(targetHost ? { targetHost } : {}),
             },
           });
-        };
-
-        const hasKnownValidLength =
-          typeof blob.contentLength === 'number' &&
-          Number.isSafeInteger(blob.contentLength) &&
-          blob.contentLength >= 0 &&
-          blob.contentLength <= maxAttachmentDownloadBytes;
-        const hasValidStoredSha256 = HEX_SHA256_RE.test(targetAttachment.sha256);
-
-        // Case 1: Known valid Content-Length <= maxBytes AND stored 64-hex SHA-256 -> direct O(1)-RAM passthrough
-        if (hasKnownValidLength && hasValidStoredSha256) {
-          const declaredLen = blob.contentLength!;
-          const normalizedSha256 = targetAttachment.sha256.toLowerCase();
-          await appendDownloadAudit(declaredLen, normalizedSha256);
-          applySecurityHeaders(declaredLen, normalizedSha256);
-
-          let streamedBytes = 0;
-          const passthroughGuard = new Transform({
-            transform(chunk, _encoding, callback) {
-              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-              streamedBytes += buf.byteLength;
-              if (streamedBytes > maxAttachmentDownloadBytes) {
-                blob.abort();
-                callback(
-                  new KernelBlobDownloadError(
-                    'blob_too_large',
-                    413,
-                    'attachment_too_large',
-                    `附件流式读取字节数超过允许下载上限 (${maxAttachmentDownloadBytes} 字节)`,
-                  ),
-                );
-                return;
-              }
-              callback(null, buf);
-            },
-          });
-
-          const abortAll = () => {
-            blob.abort();
-            if (!passthroughGuard.destroyed) {
-              passthroughGuard.destroy();
-            }
-          };
-
-          blob.stream.once('error', () => {
-            abortAll();
-            if (!reply.raw.destroyed) {
-              reply.raw.destroy();
-            }
-          });
-          passthroughGuard.once('error', () => {
-            blob.abort();
-            if (!reply.raw.destroyed) {
-              reply.raw.destroy();
-            }
-          });
-          reply.raw.once('close', () => {
-            if (!reply.raw.writableEnded) {
-              abortAll();
-            }
-          });
-
-          blob.stream.pipe(passthroughGuard);
-          return reply.code(200).send(passthroughGuard);
-        }
-
-        // Case 2: Unknown chunked length OR non-SHA256 metadata (e.g. raw Stalwart JMAP blobId) ->
-        // stream into bounded 0o600 temp file (~64 KiB constant RAM) while computing real SHA-256 & byte count,
-        // abort + unlink + return clean JSON 413 on overflow, otherwise stream back with guaranteed idempotent unlink.
-        const tempPath = path.join(
-          os.tmpdir(),
-          `torchlink-bot-att-${Date.now()}-${crypto.randomBytes(8).toString('hex')}.tmp`,
-        );
-        let tempUnlinked = false;
-        const unlinkTempFile = () => {
-          if (tempUnlinked) return;
-          void fs.promises
-            .unlink(tempPath)
-            .then(() => {
-              tempUnlinked = true;
-            })
-            .catch((unlinkErr: NodeJS.ErrnoException) => {
-              if (unlinkErr?.code === 'ENOENT') {
-                tempUnlinked = true;
-              }
-            });
-        };
-
-        let streamedBytes = 0;
-        const sha256Hasher = crypto.createHash('sha256');
-        const writeStream = fs.createWriteStream(tempPath, { mode: 0o600 });
-        const byteCounterAndHasher = new Transform({
-          transform(chunk, _encoding, callback) {
-            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-            streamedBytes += buf.byteLength;
-            if (streamedBytes > maxAttachmentDownloadBytes) {
-              blob.abort();
-              callback(
-                new KernelBlobDownloadError(
-                  'blob_too_large',
-                  413,
-                  'attachment_too_large',
-                  `附件流式读取字节数超过允许下载上限 (${maxAttachmentDownloadBytes} 字节)`,
-                ),
-              );
-              return;
-            }
-            sha256Hasher.update(buf);
-            callback(null, buf);
-          },
-        });
-
-        let clientDisconnectedDuringStage = false;
-        const onClientCloseDuringStage = () => {
-          if (!reply.raw.writableEnded) {
-            clientDisconnectedDuringStage = true;
-            blob.abort();
-          }
-        };
-        reply.raw.once('close', onClientCloseDuringStage);
-
-        try {
-          await pipeline(blob.stream, byteCounterAndHasher, writeStream);
-        } catch (streamErr) {
-          reply.raw.off('close', onClientCloseDuringStage);
-          blob.abort();
-          if (!writeStream.closed) {
-            const closePromise = new Promise<void>((resolve) => {
-              writeStream.once('close', () => resolve());
-            });
-            writeStream.destroy();
-            await closePromise;
-          }
-          await fs.promises.unlink(tempPath).catch(() => {});
-          tempUnlinked = true;
-          if (clientDisconnectedDuringStage || reply.raw.destroyed || reply.raw.closed) {
-            return;
-          }
-          throw streamErr;
-        }
-        reply.raw.off('close', onClientCloseDuringStage);
-
-        if (clientDisconnectedDuringStage || reply.raw.destroyed || reply.raw.closed) {
-          await fs.promises.unlink(tempPath).catch(() => {});
-          tempUnlinked = true;
-          return;
-        }
-
-        const computedSha256 = sha256Hasher.digest('hex');
-        try {
-          await appendDownloadAudit(streamedBytes, computedSha256);
-        } catch (auditErr) {
-          await fs.promises.unlink(tempPath).catch(() => {});
-          tempUnlinked = true;
-          throw auditErr;
-        }
-
-        if (reply.raw.destroyed || reply.raw.closed) {
-          await fs.promises.unlink(tempPath).catch(() => {});
-          tempUnlinked = true;
-          return;
-        }
-
-        applySecurityHeaders(streamedBytes, computedSha256);
-        const readStream = fs.createReadStream(tempPath);
-        readStream.once('close', unlinkTempFile);
-        readStream.once('error', () => {
-          readStream.destroy();
-          unlinkTempFile();
-        });
-        reply.raw.once('close', () => {
-          if (!readStream.closed) {
-            readStream.destroy();
-          } else {
-            unlinkTempFile();
-          }
-        });
-        return reply.code(200).send(readStream);
-      } catch (err) {
-        if (err instanceof KernelBlobDownloadError) {
-          return reply.code(err.httpStatus).send({
-            code:
-              err.httpStatus === 403
-                ? '403_FORBIDDEN'
-                : err.httpStatus === 409
-                  ? '409_CONFLICT'
-                  : 'HTTP_ERROR',
-            blockedBy: err.reason,
-            reason: err.reason,
-            message: err.message,
-          });
-        }
-        return reply.code(502).send({
-          code: 'HTTP_ERROR',
-          blockedBy: 'attachment_upstream_error',
-          reason: 'attachment_upstream_error',
-          message: `附件下载失败：${err instanceof Error ? err.message : 'upstream error'}`,
-        });
-      }
+        },
+      });
     },
   );
 }

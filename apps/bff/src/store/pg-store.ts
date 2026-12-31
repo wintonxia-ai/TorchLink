@@ -2945,6 +2945,218 @@ export class PgBffStore implements BffStore {
     }
   }
 
+  async findResendInboundEmailIdsByMessages(
+    scope: IsolationScope,
+    candidates: ReadonlyArray<{ messageId: string; threadId?: string }>,
+  ): Promise<Map<string, string>> {
+    const result = new Map<string, string>();
+    const uniqueMessageIds = Array.from(
+      new Set(
+        candidates
+          .map((c) => c.messageId.trim())
+          .filter((id) => id.length > 0),
+      ),
+    );
+    if (uniqueMessageIds.length === 0) return result;
+
+    // Priority 1: Triple-scoped join of `mail_messages` with `inbound_webhook_events`
+    const primaryRes = await this.pool.query(
+      `SELECT m.message_id, e.provider_email_id
+         FROM mail_messages m
+         JOIN inbound_webhook_events e
+           ON e.provider = 'resend'
+          AND e.status = 'ingested'
+          AND e.provider_email_id IS NOT NULL
+          AND e.matched_message_id = m.message_id
+          AND (e.matched_thread_id IS NULL OR e.matched_thread_id = m.thread_id)
+        WHERE m.tenant_id = $1
+          AND m.legal_entity_id = $2
+          AND m.project_id = $3
+          AND m.message_id = ANY($4::text[])`,
+      [scope.tenantId, scope.legalEntityId, scope.projectId, uniqueMessageIds],
+    );
+    for (const row of primaryRes.rows) {
+      const msgId = typeof row.message_id === 'string' ? row.message_id.trim() : '';
+      const emailId = typeof row.provider_email_id === 'string' ? row.provider_email_id.trim() : '';
+      if (msgId && emailId && !result.has(msgId)) {
+        result.set(msgId, emailId);
+      }
+    }
+
+    // Priority 2: Multi-scope fanout fallback via strictly triple-scoped `audit_event_chain`
+    // joined with `mail_messages` so only messages existing in the caller's triple scope resolve.
+    const remainingIds = uniqueMessageIds.filter((id) => !result.has(id));
+    if (remainingIds.length > 0) {
+      const auditRes = await this.pool.query(
+        `SELECT m.message_id AS message_id,
+                a.payload_json->>'providerEmailId' AS provider_email_id
+           FROM audit_event_chain a
+          INNER JOIN mail_messages m
+             ON m.message_id = a.payload_json->>'messageId'
+            AND m.tenant_id = $1
+            AND m.legal_entity_id = $2
+            AND m.project_id = $3
+          WHERE a.tenant_id = $1
+            AND a.legal_entity_id = $2
+            AND a.project_id = $3
+            AND a.event_type = 'mail.inbound.webhook_ingested'
+            AND a.payload_json->>'provider' = 'resend'
+            AND a.payload_json->>'messageId' = ANY($4::text[])
+            AND NULLIF(btrim(COALESCE(a.payload_json->>'providerEmailId', '')), '') IS NOT NULL
+          ORDER BY a.seq_id DESC`,
+        [scope.tenantId, scope.legalEntityId, scope.projectId, remainingIds],
+      );
+      for (const row of auditRes.rows) {
+        const msgId = typeof row.message_id === 'string' ? row.message_id.trim() : '';
+        const emailId =
+          typeof row.provider_email_id === 'string' ? row.provider_email_id.trim() : '';
+        if (msgId && emailId && !result.has(msgId)) {
+          result.set(msgId, emailId);
+        }
+      }
+    }
+
+    return result;
+  }
+
+  async backfillAttachmentMetadata(
+    scope: IsolationScope,
+    params: {
+      threadId: string;
+      messageId: string;
+      attachmentId: string;
+      patch: {
+        sizeBytes?: number;
+        sizeLabel?: string;
+        sha256?: string;
+        sha256Verified?: boolean;
+        source?: 'resend';
+        resendEmailId?: string;
+      };
+    },
+  ): Promise<boolean> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const threadRes = await client.query(
+        `SELECT messages_json FROM mail_threads
+          WHERE thread_id = $1 AND tenant_id = $2 AND legal_entity_id = $3 AND project_id = $4
+          FOR UPDATE`,
+        [params.threadId, scope.tenantId, scope.legalEntityId, scope.projectId],
+      );
+      const row = threadRes.rows[0];
+      if (!row || !Array.isArray(row.messages_json)) {
+        await client.query('ROLLBACK');
+        return false;
+      }
+
+      const messages = structuredClone(row.messages_json) as MailThread['messages'];
+      const targetMsg = messages.find((m) => m && m.id === params.messageId);
+      if (!targetMsg || !Array.isArray(targetMsg.attachments)) {
+        await client.query('ROLLBACK');
+        return false;
+      }
+      const targetAtt = targetMsg.attachments.find((a) => a && a.id === params.attachmentId);
+      if (!targetAtt) {
+        await client.query('ROLLBACK');
+        return false;
+      }
+
+      // [V2.24 P1-1] Immutability guard: once content SHA-256 is verified (`sha256Verified === true`),
+      // strictly refuse overwriting `sha256`, `sizeBytes`, `sizeLabel`, or downgrading `sha256Verified` to `false`.
+      const alreadyVerified = targetAtt.sha256Verified === true;
+      if (alreadyVerified) {
+        const incomingSha =
+          typeof params.patch.sha256 === 'string' ? params.patch.sha256.trim().toLowerCase() : '';
+        const existingSha =
+          typeof targetAtt.sha256 === 'string' ? targetAtt.sha256.trim().toLowerCase() : '';
+        if (
+          params.patch.sha256Verified === false ||
+          (incomingSha.length > 0 && existingSha.length > 0 && incomingSha !== existingSha) ||
+          (typeof params.patch.sizeBytes === 'number' &&
+            typeof targetAtt.sizeBytes === 'number' &&
+            params.patch.sizeBytes !== targetAtt.sizeBytes)
+        ) {
+          await client.query('ROLLBACK');
+          return false;
+        }
+        let filledMissingRef = false;
+        if (params.patch.source && !targetAtt.source) {
+          targetAtt.source = params.patch.source;
+          filledMissingRef = true;
+        }
+        if (
+          typeof params.patch.resendEmailId === 'string' &&
+          params.patch.resendEmailId.trim() &&
+          !targetAtt.resendEmailId
+        ) {
+          targetAtt.resendEmailId = params.patch.resendEmailId.trim();
+          filledMissingRef = true;
+        }
+        if (!filledMissingRef) {
+          await client.query('ROLLBACK');
+          return false;
+        }
+      } else {
+        if (typeof params.patch.sizeBytes === 'number') targetAtt.sizeBytes = params.patch.sizeBytes;
+        if (typeof params.patch.sizeLabel === 'string' && params.patch.sizeLabel.trim()) {
+          targetAtt.sizeLabel = params.patch.sizeLabel.trim();
+        }
+        if (typeof params.patch.sha256 === 'string' && params.patch.sha256.trim()) {
+          targetAtt.sha256 = params.patch.sha256.trim().toLowerCase();
+        }
+        if (typeof params.patch.sha256Verified === 'boolean') {
+          targetAtt.sha256Verified = params.patch.sha256Verified;
+        }
+        if (params.patch.source) {
+          targetAtt.source = params.patch.source;
+        }
+        if (typeof params.patch.resendEmailId === 'string' && params.patch.resendEmailId.trim()) {
+          targetAtt.resendEmailId = params.patch.resendEmailId.trim();
+        }
+      }
+
+      await client.query(
+        `UPDATE mail_threads
+            SET messages_json = $5::jsonb
+          WHERE thread_id = $1 AND tenant_id = $2 AND legal_entity_id = $3 AND project_id = $4`,
+        [
+          params.threadId,
+          scope.tenantId,
+          scope.legalEntityId,
+          scope.projectId,
+          JSON.stringify(messages),
+        ],
+      );
+
+      await client.query(
+        `UPDATE mail_messages
+            SET attachments_json = $6::jsonb
+          WHERE message_id = $1
+            AND thread_id = $2
+            AND tenant_id = $3
+            AND legal_entity_id = $4
+            AND project_id = $5`,
+        [
+          params.messageId,
+          params.threadId,
+          scope.tenantId,
+          scope.legalEntityId,
+          scope.projectId,
+          JSON.stringify(targetMsg.attachments),
+        ],
+      );
+
+      await client.query('COMMIT');
+      return true;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
   /* ---- Concurrency-Safe Hash-Chained Audit Log (pg_advisory_xact_lock) ---- */
 
   async appendAuditEvent(input: {

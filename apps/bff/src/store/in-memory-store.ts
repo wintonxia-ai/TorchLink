@@ -2612,6 +2612,149 @@ export class InMemoryTransactionalStore implements BffStore {
     };
   }
 
+  async findResendInboundEmailIdsByMessages(
+    scope: IsolationScope,
+    candidates: ReadonlyArray<{ messageId: string; threadId?: string }>,
+  ): Promise<Map<string, string>> {
+    const result = new Map<string, string>();
+    const requestedIds = new Set(
+      candidates.map((c) => c.messageId.trim()).filter((id) => id.length > 0),
+    );
+    if (requestedIds.size === 0) return result;
+
+    // Strictly verify message membership inside caller's triple isolation scope
+    const scopedMessageToThread = new Map<string, string>();
+    for (const entry of this.threads.values()) {
+      if (!scopeEquals(entry.scope, scope)) continue;
+      for (const msg of entry.thread.messages) {
+        if (requestedIds.has(msg.id)) {
+          scopedMessageToThread.set(msg.id, entry.thread.id);
+        }
+      }
+    }
+    if (scopedMessageToThread.size === 0) return result;
+
+    // Priority 1: inbound_webhook_events matched by messageId (+ optional threadId)
+    for (const ev of this.inboundWebhookEvents.values()) {
+      if (
+        ev.provider !== 'resend' ||
+        ev.status !== 'ingested' ||
+        !ev.providerEmailId ||
+        !ev.matchedMessageId
+      ) {
+        continue;
+      }
+      const expectedThreadId = scopedMessageToThread.get(ev.matchedMessageId);
+      if (!expectedThreadId) continue;
+      if (ev.matchedThreadId && ev.matchedThreadId !== expectedThreadId) continue;
+      if (!result.has(ev.matchedMessageId)) {
+        result.set(ev.matchedMessageId, ev.providerEmailId.trim());
+      }
+    }
+
+    // Priority 2: Multi-scope fanout fallback via strictly triple-scoped audit_event_chain
+    if (result.size < scopedMessageToThread.size) {
+      for (let i = this.auditEvents.length - 1; i >= 0; i -= 1) {
+        const ev = this.auditEvents[i];
+        if (
+          !ev ||
+          ev.tenantId !== scope.tenantId ||
+          ev.legalEntityId !== scope.legalEntityId ||
+          ev.projectId !== scope.projectId ||
+          ev.eventType !== 'mail.inbound.webhook_ingested'
+        ) {
+          continue;
+        }
+        const provider = ev.payload.provider;
+        const msgId = typeof ev.payload.messageId === 'string' ? ev.payload.messageId.trim() : '';
+        const emailId =
+          typeof ev.payload.providerEmailId === 'string' ? ev.payload.providerEmailId.trim() : '';
+        if (provider !== 'resend' || !msgId || !emailId) continue;
+        if (!scopedMessageToThread.has(msgId) || result.has(msgId)) continue;
+        result.set(msgId, emailId);
+      }
+    }
+
+    return result;
+  }
+
+  async backfillAttachmentMetadata(
+    scope: IsolationScope,
+    params: {
+      threadId: string;
+      messageId: string;
+      attachmentId: string;
+      patch: {
+        sizeBytes?: number;
+        sizeLabel?: string;
+        sha256?: string;
+        sha256Verified?: boolean;
+        source?: 'resend';
+        resendEmailId?: string;
+      };
+    },
+  ): Promise<boolean> {
+    const entry = this.threads.get(params.threadId);
+    if (!entry || !scopeEquals(entry.scope, scope)) {
+      return false;
+    }
+    const targetMsg = entry.thread.messages.find((m) => m.id === params.messageId);
+    if (!targetMsg) return false;
+    const targetAtt = targetMsg.attachments.find((a) => a.id === params.attachmentId);
+    if (!targetAtt) return false;
+
+    // [V2.24 P1-1] Immutability guard: once content SHA-256 is verified (`sha256Verified === true`),
+    // strictly refuse overwriting `sha256`, `sizeBytes`, `sizeLabel`, or downgrading `sha256Verified` to `false`.
+    const alreadyVerified = targetAtt.sha256Verified === true;
+    if (alreadyVerified) {
+      const incomingSha =
+        typeof params.patch.sha256 === 'string' ? params.patch.sha256.trim().toLowerCase() : '';
+      const existingSha =
+        typeof targetAtt.sha256 === 'string' ? targetAtt.sha256.trim().toLowerCase() : '';
+      if (
+        params.patch.sha256Verified === false ||
+        (incomingSha.length > 0 && existingSha.length > 0 && incomingSha !== existingSha) ||
+        (typeof params.patch.sizeBytes === 'number' &&
+          typeof targetAtt.sizeBytes === 'number' &&
+          params.patch.sizeBytes !== targetAtt.sizeBytes)
+      ) {
+        return false;
+      }
+      let filledMissingRef = false;
+      if (params.patch.source && !targetAtt.source) {
+        targetAtt.source = params.patch.source;
+        filledMissingRef = true;
+      }
+      if (
+        typeof params.patch.resendEmailId === 'string' &&
+        params.patch.resendEmailId.trim() &&
+        !targetAtt.resendEmailId
+      ) {
+        targetAtt.resendEmailId = params.patch.resendEmailId.trim();
+        filledMissingRef = true;
+      }
+      return filledMissingRef;
+    }
+
+    if (typeof params.patch.sizeBytes === 'number') targetAtt.sizeBytes = params.patch.sizeBytes;
+    if (typeof params.patch.sizeLabel === 'string' && params.patch.sizeLabel.trim()) {
+      targetAtt.sizeLabel = params.patch.sizeLabel.trim();
+    }
+    if (typeof params.patch.sha256 === 'string' && params.patch.sha256.trim()) {
+      targetAtt.sha256 = params.patch.sha256.trim().toLowerCase();
+    }
+    if (typeof params.patch.sha256Verified === 'boolean') {
+      targetAtt.sha256Verified = params.patch.sha256Verified;
+    }
+    if (params.patch.source) {
+      targetAtt.source = params.patch.source;
+    }
+    if (typeof params.patch.resendEmailId === 'string' && params.patch.resendEmailId.trim()) {
+      targetAtt.resendEmailId = params.patch.resendEmailId.trim();
+    }
+    return true;
+  }
+
   async appendAuditEvent(input: {
     scope: IsolationScope;
     actorPrincipalId: string;

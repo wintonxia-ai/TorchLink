@@ -392,6 +392,12 @@ export const MailAttachmentSchema = z.object({
         val === 'sample',
     )
     .optional(),
+  /** V2.24: External inbound provider (Resend Receiving) email_id for authorized attachment download */
+  resendEmailId: z.string().optional(),
+  /** V2.24: True when sha256 was computed over real binary content bytes (not metadata placeholder) */
+  sha256Verified: z.boolean().optional(),
+  /** V2.24: Projected downloadability flag for Web / API attachment listings */
+  downloadable: z.boolean().optional(),
 });
 export type MailAttachment = z.infer<typeof MailAttachmentSchema>;
 

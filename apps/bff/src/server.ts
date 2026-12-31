@@ -26,6 +26,7 @@ import {
   InboundMailWebhookDispatcher,
   type InboundMailWebhookDispatcherOptions,
 } from './webhooks/inbound-mail-notifier';
+import { ResendInboundClient } from './webhooks/resend-inbound-client';
 
 export interface CreateBffServerOptions {
   store?: BffStore;
@@ -97,15 +98,27 @@ export async function createBffServer(
       options.security?.hostAssertionReplayCache ?? new HostAssertionReplayCache(),
   };
 
+  const resendInboundClient = new ResendInboundClient({
+    apiKey: options.inboundWebhook?.resendApiKey,
+    apiKeyFile: options.inboundWebhook?.resendApiKeyFile,
+    baseUrl: options.inboundWebhook?.resendApiBaseUrl,
+    fetchImpl: options.inboundWebhook?.fetchImpl,
+    downloadFetchImpl: options.inboundWebhook?.downloadFetchImpl,
+    dnsLookup: options.inboundWebhook?.dnsLookup,
+    allowUnsafeLoopbackForTest: options.inboundWebhook?.allowUnsafeLoopbackForTest,
+    timeoutMs: options.inboundWebhook?.timeoutMs,
+  });
+
   const app = Fastify({
     logger: options.logger ?? false,
   });
 
-  if (inboundMailNotifier) {
-    app.addHook('onClose', async () => {
+  app.addHook('onClose', async () => {
+    resendInboundClient.close();
+    if (inboundMailNotifier) {
       inboundMailNotifier.close();
-    });
-  }
+    }
+  });
 
   await app.register(cookie);
 
@@ -166,6 +179,7 @@ export async function createBffServer(
     store,
     kernel,
     security,
+    resendInboundClient,
     maxAttachmentDownloadBytes: options.maxAttachmentDownloadBytes,
     attachmentDownloadRateLimitPerMin: options.attachmentDownloadRateLimitPerMin,
     idempotencyInProgressTtlMs: options.idempotencyInProgressTtlMs,
@@ -190,6 +204,7 @@ export async function createBffServer(
     store,
     kernel,
     security,
+    resendInboundClient,
     maxAttachmentDownloadBytes: options.maxAttachmentDownloadBytes,
     attachmentDownloadRateLimitPerMin: options.attachmentDownloadRateLimitPerMin,
     idempotencyInProgressTtlMs: options.idempotencyInProgressTtlMs,
@@ -199,6 +214,7 @@ export async function createBffServer(
   await registerInboundWebhookRoutes(app, {
     store,
     config: options.inboundWebhook,
+    resendInboundClient,
     inboundMailNotifier,
   });
 

@@ -93,12 +93,39 @@ export function resolveSafeAttachmentMimeType(
 }
 
 /**
+ * Strictly validates a Resend Receiving email_id or attachment_id before URL path interpolation.
+ * Rejects path separators, traversal (`..`), query/fragment delimiters, percent-encoding, whitespace, and control chars.
+ */
+const SAFE_RESEND_PROVIDER_ID_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?$/;
+
+export function isValidResendProviderId(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  if (raw.length === 0 || raw.length > 128) return false;
+  if (raw !== raw.trim()) return false;
+  if (raw === '.' || raw === '..') return false;
+  if (raw.includes('..') || /[\/\\?#%\s\x00-\x1f\x7f]/.test(raw)) return false;
+  return SAFE_RESEND_PROVIDER_ID_RE.test(raw);
+}
+
+/**
+ * Formats a byte size into a human-readable size label (`B`, `KB`, `MB`).
+ */
+export function formatAttachmentSizeLabel(bytes: unknown): string {
+  const num = typeof bytes === 'number' ? bytes : Number(bytes);
+  if (!Number.isFinite(num) || num < 0) return '未知大小';
+  if (num < 1024) return `${Math.round(num)} B`;
+  if (num < 1024 * 1024) return `${(num / 1024).toFixed(1).replace(/\.0$/, '')} KB`;
+  return `${(num / (1024 * 1024)).toFixed(1).replace(/\.0$/, '')} MB`;
+}
+
+/**
  * Builds an RFC 6266 / RFC 5987 safe `Content-Disposition: attachment` header,
- * stripping CR/LF, control characters, quotes, semicolons, and path separators.
+ * stripping CR/LF, control characters, Unicode Bidi overrides, quotes, semicolons, and path separators.
  */
 export function buildSafeContentDisposition(rawName?: string): string {
   const cleanedUnicode = (rawName ?? '')
     .replace(/[\r\n\x00-\x1f\x7f]/g, '')
+    .replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
     .replace(/[\/\\"'`;]/g, '_')
     .trim()
     .slice(0, 180);
@@ -115,14 +142,37 @@ export function buildSafeContentDisposition(rawName?: string): string {
   return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${utf8Encoded}`;
 }
 
+export interface AttachmentDownloadableOptions {
+  /** Optional Resend Receiving email_id resolved on-demand for historical `msg_in_*` records */
+  resendEmailId?: string;
+  /** Whether BFF has Resend Receiving API credentials configured (defaults to true when omitted) */
+  resendDownloadEnabled?: boolean;
+}
+
 /**
- * Determines whether an attachment carries a genuine downloadable JMAP blobId
- * (rejecting sample/synthetic placeholder attachments or Resend records lacking a blob).
+ * Determines whether an attachment has a genuine downloadable backing entity:
+ * 1. Stalwart JMAP blob (`blobId` validated by `isValidJmapBlobId`), OR
+ * 2. External Resend Receiving inbound attachment (`resendEmailId` on attachment or resolved
+ *    from scoped inbound ledger + valid Resend attachment `id`, when Resend API key is configured).
+ * Always rejects `source === 'sample'` or unbacked records lacking both JMAP blobId and Resend reference.
  */
-export function isAttachmentDownloadable(att: MailAttachment): boolean {
+export function isAttachmentDownloadable(
+  att: MailAttachment,
+  options?: AttachmentDownloadableOptions,
+): boolean {
   if (att.source === 'sample') return false;
-  if (!att.blobId) return false;
-  return isValidJmapBlobId(att.blobId);
+  if (att.blobId && isValidJmapBlobId(att.blobId)) {
+    return true;
+  }
+  const effectiveResendEmailId = att.resendEmailId ?? options?.resendEmailId;
+  if (
+    options?.resendDownloadEnabled !== false &&
+    isValidResendProviderId(effectiveResendEmailId) &&
+    isValidResendProviderId(att.id)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**

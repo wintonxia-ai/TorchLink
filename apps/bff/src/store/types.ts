@@ -685,6 +685,36 @@ export interface BffStore {
   finalizeInboundWebhookEvent(input: FinalizeInboundWebhookInput): Promise<void>;
   resolveInboundRecipients(candidateEmails: string[]): Promise<ResolvedInboundRecipient[]>;
   ingestInboundEmail(input: IngestInboundEmailInput): Promise<IngestInboundEmailResult>;
+  /**
+   * V2.24: Strictly triple-scoped batch lookup resolving Resend Receiving `provider_email_id`
+   * for historical `msg_in_*` messages whose `attachments_json` predates `resendEmailId`.
+   * Zero SQL migrations: queries existing `mail_messages`, `inbound_webhook_events`, and `audit_event_chain`.
+   */
+  findResendInboundEmailIdsByMessages(
+    scope: IsolationScope,
+    candidates: ReadonlyArray<{ messageId: string; threadId?: string }>,
+  ): Promise<Map<string, string>>;
+  /**
+   * V2.24: Best-effort triple-scoped backfill of verified attachment metadata
+   * (`sizeBytes`, `sizeLabel`, real content `sha256`, `sha256Verified`, `source`, `resendEmailId`)
+   * inside existing JSONB columns (`mail_threads.messages_json` & `mail_messages.attachments_json`).
+   */
+  backfillAttachmentMetadata(
+    scope: IsolationScope,
+    params: {
+      threadId: string;
+      messageId: string;
+      attachmentId: string;
+      patch: {
+        sizeBytes?: number;
+        sizeLabel?: string;
+        sha256?: string;
+        sha256Verified?: boolean;
+        source?: 'resend';
+        resendEmailId?: string;
+      };
+    },
+  ): Promise<boolean>;
 
   // V2.5 + V2.15: Organization Lifecycle & Atomic Idempotency Keys (triple-isolated, zero DB migration)
   getInternalIdempotencyKey(
