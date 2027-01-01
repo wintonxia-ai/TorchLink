@@ -436,7 +436,7 @@ function addDaysIsoUtc(isoDate: string, days: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-function normalizeEmailList(input: string | string[] | undefined): {
+function normalizeEmailList(input: string | string[] | undefined, unique = true): {
   emails: string[];
   invalid: string[];
 } {
@@ -458,7 +458,7 @@ function normalizeEmailList(input: string | string[] | undefined): {
       continue;
     }
     const lower = trimmed.toLowerCase();
-    if (!seen.has(lower)) {
+    if (!unique || !seen.has(lower)) {
       seen.add(lower);
       emails.push(lower);
     }
@@ -2178,6 +2178,9 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
 
       const toParsed = normalizeEmailList(effectiveToInput);
       const ccParsed = normalizeEmailList(effectiveCcInput);
+        if (batch && toParsed.emails.some(address => ccParsed.emails.includes(address))) {
+          return reply.code(400).send({ code: 'INVALID_REQUEST' });
+        }
       if (toParsed.invalid.length > 0 || ccParsed.invalid.length > 0) {
         return reply.code(400).send({
           code: 'HTTP_ERROR',
@@ -2559,8 +2562,8 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           });
           const original = sourceDraft;
           if (original && consume) {
-            const to = normalizeEmailList(original.to);
-            const cc = normalizeEmailList(original.cc);
+            const to = normalizeEmailList(original.to, false);
+            const cc = normalizeEmailList(original.cc, false);
             const same = original.mode === 'new' && !original.threadId && !original.quotedText && !original.perVendorOverrides &&
               !('bcc' in original) && !original.attachments.length && !to.invalid.length && !cc.invalid.length &&
               messages.length === to.emails.length && messages.every((m, i) =>
@@ -4142,8 +4145,9 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           await store.getCalendarInvitationById(botScope, params.invitationId) : null;
         if (parent && !isCalendarInvitationOwnedByBot(parent, entity)) return reply.code(404).send({ code: 'NOT_FOUND' });
         const uid = parent?.icalUid ?? params?.icalUid;
-        const calendar = uid && params?.sequence !== undefined ?
-          { uid, sequence: params.sequence, method: params.mode === 'cancel' ? 'CANCEL' : 'REQUEST', digest: providedDigest } : true;
+      if (params?.mode && params.mode !== 'create' && params.invitationId && !parent) return reply.code(404).send({ code: 'NOT_FOUND' });
+      const calendar = uid ?
+        { uid, sequence: params?.sequence, method: params?.mode === 'cancel' ? 'CANCEL' : 'REQUEST', digest: providedDigest } : true;
         const batch = await openBatch(sender, organizerEmail, action, params ?? {}, { calendar, legacy: effectiveIdempotencyKey }, reply);
         if (reply.sent) return;
       const confirmRouteKey = `POST:/api/v1/internal/bot-gateway/execute#confirm_calendar_invitation:${entity.record.id}`;
@@ -4525,7 +4529,13 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           result: toBotCalendarInvitationDetail(updatedEntity ?? createRes.invitation),
         };
           await claim?.complete(conflict ? 409 : 200, envelope);
-          return reply.code(conflict ? 409 : 200).send(envelope);
+        if (conflict) {
+          const submissions = deliveryUpdates.map(({ deliveryStatus, deliveryError, stalwartSubmissionId }) => ({
+            deliveryStatus, deliveryError, stalwartSubmissionId,
+          }));
+          return reply.code(409).send({ ...envelope, result: { ...envelope.result, submissions } });
+        }
+        return reply.code(200).send(envelope);
       } finally {
         await claim?.release();
       }

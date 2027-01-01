@@ -42,6 +42,8 @@ import {
   buildSignedOfflineHandoverBundle,
   type HandoverKeyMaterial,
 } from '../handover/handover-package';
+import { InMemoryStalwartAdapter } from '../kernel/in-memory-stalwart-adapter';
+import { InMemoryTransactionalStore } from '../store/in-memory-store';
 import type { SelfHostedMailKernelAdapter } from '../kernel/types';
 import type { BffStore, BotEntity } from '../store/types';
 import { acquireIdempotencySlot } from '../utils/idempotency';
@@ -600,6 +602,9 @@ export function registerBotRoutes(app: FastifyInstance, deps: BotsRouteDeps): vo
       // Generate high-entropy internal mailbox secret strictly within BFF -> mail kernel boundary (NEVER returned/logged)
       if (enforced(store) && !deps.publishMailbox) return reply.code(503).send({ code: 'UNAVAILABLE' });
       const internalMailboxSecret = crypto.randomBytes(32).toString('base64url');
+      const isolated = store instanceof InMemoryTransactionalStore && kernel instanceof InMemoryStalwartAdapter &&
+        !kernel.getBotKernelAccount(entity.record.id) ? kernel : undefined;
+      const attempt = isolated?.getProvisionAttemptCount();
       let provisioned: Awaited<ReturnType<SelfHostedMailKernelAdapter['provisionBotAccount']>>;
       try {
         provisioned = await kernel.provisionBotAccount({
@@ -707,10 +712,24 @@ export function registerBotRoutes(app: FastifyInstance, deps: BotsRouteDeps): vo
           bindingToken: bindingTokenRecord,
         });
       } catch (dbErr) {
-        if (enforced(store) && dbErr instanceof Error && dbErr.message === 'APPROVAL_UNCONFIRMED')
-          return reply.code(503).send({ code: 'APPROVAL_UNCONFIRMED' });
-        // P0-1 Compensation: DB commit failed after mail-kernel provisioning -> immediately clear kernel secrets
-        // so zero live-secret orphan accounts and zero orphan binding tokens remain!
+        const botId = entity.record.id;
+        const guard = bindingGuard(updatedEntity);
+        const current = await store.getBot(auth.scope, botId).catch(() => null);
+        const marker = await store.getInternalIdempotencyKey(auth.scope, guard.idempotencyKey).catch(() => undefined);
+        const unsigned = isolated && await store.listBotBindingTokens(auth.scope, botId).then(tokens => !tokens.length, () => false);
+        const untouched = unsigned && marker === null && current?.record.status === 'pending_approval' &&
+          current.fencingEpoch === entity.fencingEpoch && current.record.mailbox === entity.record.mailbox &&
+          isolated?.getBotKernelAccount(botId)?.stalwartAccountId === provisioned.stalwartAccountId &&
+          !(dbErr instanceof Error && dbErr.message === 'APPROVAL_UNCONFIRMED');
+        if (!isolated || attempt === undefined || isolated.getProvisionAttemptCount() !== attempt + 1 || !untouched) {
+          const pending = current?.record.status === 'active' && bindingGuard(current).requestHash === guard.requestHash &&
+            marker?.routeKey === 'ogw/bind' && marker.statusCode === 0 && marker.requestHash === guard.requestHash;
+          const review = pending ? 'BINDING_PENDING' : 'UNKNOWN';
+          const failure = { code: 'APPROVAL_UNCONFIRMED', review, message: '请管理员核对审批与绑定，勿重复审批' };
+          await idem.claim?.complete(503, failure).catch(() => undefined);
+          return reply.code(503).send(failure);
+        }
+        // Only the isolated, newly provisioned in-memory account has an exclusive compensation path.
         const dbReason = dbErr instanceof Error ? dbErr.message : '控制面数据库原子事务提交失败';
         const compensatedAt = new Date().toISOString();
         let compensationOk = false;

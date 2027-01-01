@@ -1729,7 +1729,7 @@ async function resolveAndReadLocalAttachments(
     throw new InvalidToolParamsError('参数 attachments 必须为对象数组');
   }
   if (rawAttachments.length === 0) {
-    return undefined;
+    return [];
   }
   if (rawAttachments.length > MAX_ATTACHMENTS_PER_EMAIL) {
     throw new LocalAttachmentError(
@@ -2143,8 +2143,10 @@ export async function dispatchToolCall(
         const effect_key = args.effect_key;
         if ('bcc' in args || (effect_key !== undefined && (typeof effect_key !== 'string' || !/^[0-9a-f]{64}$/.test(effect_key))))
           throw new InvalidToolParamsError('Invalid outbound parameters');
-        const draftId = readOptionalString(args, 'draftId')?.trim() || undefined;
-        const templateId = readOptionalString(args, 'templateId')?.trim() || undefined;
+        if (Object.values(args).includes(null)) throw new InvalidToolParamsError('Invalid outbound parameters');
+        const optionalId = (key: string) => args[key] === undefined ? undefined : readRequiredString(args, key).trim();
+        const draftId = optionalId('draftId');
+        const templateId = optionalId('templateId');
         // V2.21: Allow omitting to/subject/bodyText when draftId is provided (server backfills from draft);
         // keep strictly required when neither draftId nor templateId supplies them.
         const to = readStringArray(args, 'to', !draftId);
@@ -2158,7 +2160,7 @@ export async function dispatchToolCall(
             ? readOptionalString(args, 'bodyText')
             : readRequiredString(args, 'bodyText');
         const bodyHtml = readOptionalString(args, 'bodyHtml');
-        const replyToThreadId = readOptionalString(args, 'replyToThreadId');
+        const replyToThreadId = optionalId('replyToThreadId');
         const encodedAttachments = await resolveAndReadLocalAttachments(
           args.attachments,
           client.getConfigFilePath(),
@@ -2174,7 +2176,7 @@ export async function dispatchToolCall(
           ...(replyToThreadId ? { replyToThreadId } : {}),
           ...(draftId ? { draftId } : {}),
           ...(templateId ? { templateId } : {}),
-          ...(encodedAttachments ? { attachments: encodedAttachments } : {}),
+          ...(encodedAttachments !== undefined ? { attachments: encodedAttachments } : {}),
         });
 
         if (res.blockedByRiskPolicy) {
@@ -2598,6 +2600,7 @@ export async function dispatchToolCall(
               {
                 error: err.message,
                 statusCode: err.statusCode,
+                ...err.receipt,
                 ...(err.blockedBy ? { blockedBy: err.blockedBy } : {}),
               },
               null,

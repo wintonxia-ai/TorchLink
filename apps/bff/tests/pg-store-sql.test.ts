@@ -24,6 +24,7 @@ function createMockPgPool(
   const exec = async (text: string, values: unknown[] = []) => {
     const normalized = text.replace(/\s+/g, ' ').trim();
     queries.push({ text: normalized, values });
+    if (normalized === 'COMMIT' || normalized === 'ROLLBACK') return { command: normalized, rows: [], rowCount: 0 };
     if (responder) {
       return responder(normalized, values);
     }

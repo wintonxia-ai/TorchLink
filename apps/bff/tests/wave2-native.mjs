@@ -1,10 +1,12 @@
 // Run from this workspace with tsx. Only an isolated database and the native loopback sandbox.
 import assert from "node:assert/strict";
+import { watchRepair } from "./wave2-windows.mjs";
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { createBffServer } from "../src/server.ts";
+import { InboundMailWebhookDispatcher } from "../src/webhooks/inbound-mail-notifier.ts";
 import { PgBffStore } from "../src/store/pg-store.ts";
 import { StalwartKernelAdapter } from "../src/kernel/stalwart-kernel-adapter.ts";
 import { InMemoryStalwartAdapter } from "../src/kernel/in-memory-stalwart-adapter.ts";
@@ -209,7 +211,11 @@ async function exerciseDrafts(db, store) {
 }
 
 async function suite({ admin, env, keys, bindings, bind, boxes, domain, state: { events, n } }, db) {
-  for (const p of bindings) await bind(p, 201);
+  await windows?.start(events);
+  for (const p of bindings) {
+    await bind(p, 201);
+    await windows?.cut("initial binding", "bind");
+  }
   const base = "https://" + env.OGW_LISTEN;
   Object.assign(process.env, {
     TORCHLINK_OGW_MODE: "enforce",
@@ -222,7 +228,7 @@ async function suite({ admin, env, keys, bindings, bind, boxes, domain, state: {
   for (const [scope, k] of Object.entries(keys))
     process.env["OGW_SIGN_" + scope.replace(":", "_").toUpperCase()] = k.export({ format: "pem", type: "pkcs8" });
   const store = new PgBffStore(db);
-  await exerciseDrafts(db,store);
+  if (!repair) await exerciseDrafts(db,store);
   const p = await store.findPrincipalById("human");
   const session = await store.createSession(p);
   const session2 = await store.createSession(p);
@@ -258,7 +264,18 @@ async function suite({ admin, env, keys, bindings, bind, boxes, domain, state: {
     const { account_id, identity_id, policy_id } = bindings[0];
     return { account_id, identity_id, policy_id };
   };
-  const { app } = await createBffServer({ store, kernel, publishMailbox });
+  const observer = repair ? repairHarness(store, db, kernel, bindings[0].account_id) : undefined;
+  await windows?.cut("before BFF");
+  const { app } = await createBffServer({ store, kernel, publishMailbox, inboundMailNotifier: observer?.notifier });
+  await windows?.cut("BFF initialization", "ready");
+  let paramsSeen = { count: 0 };
+  if (repair) app.addHook("preHandler", async req => {
+    if (req.url === gateway && req.body?.action === "send_email") {
+      const { bodyHtml, attachments } = req.body.params;
+      paramsSeen = { count: paramsSeen.count + 1, html: bodyHtml === "",
+        emptyFiles: Array.isArray(attachments) && attachments.length === 0 };
+    }
+  });
   const web = (url, payload, idem) =>
     app.inject({
       method: "POST",
@@ -296,6 +313,7 @@ async function suite({ admin, env, keys, bindings, bind, boxes, domain, state: {
         attachments: [],
       }),
     );
+    await windows?.cut("human preview");
     const { actionId, approvalId, bindingDigest, fencingEpoch } = result.isolatedPreviews[0].approvalFreeze;
     if (source) {
       const payload = { approval_id: approvalId, expected_binding_digest: bindingDigest, fencing_epoch: fencingEpoch };
@@ -362,11 +380,13 @@ async function suite({ admin, env, keys, bindings, bind, boxes, domain, state: {
   }
   const actions = async () =>
     (await admin.query("select * from tl_ogw.outbound_actions order by created_at desc")).rows;
-  async function verify(name, fn, size = 1) {
+  async function verify(name, fn, size = 1, expectedHtml) {
     await pause(3100);
     const start = events.length;
     const before = (await actions()).length;
     const response = await fn();
+    await windows?.cut(name, name.startsWith("ics-") ? "invite" : "send");
+    if (repair) console.log("result", name, "mcpError", Boolean(response.isError), "batch", n("batch"));
     verifyRecord(events,"accepted",size);
     const rows = await actions();
     assert.equal(rows.length, before + 1);
@@ -381,6 +401,13 @@ async function suite({ admin, env, keys, bindings, bind, boxes, domain, state: {
     assert.deepEqual(audit.rows,[{reason:"R2:"+"A".repeat(size),event_type:"accepted_direct"}]);
     const { raw, m } = await boxes[1].inbox(rows[0].wire_id);
     if (name.startsWith("draft-")) {
+      if (expectedHtml !== undefined) {
+        const parts = (m.htmlBody ?? []).map(part => m.bodyValues[part.partId]?.value ?? "");
+        const html = parts.some(value => value.includes("<p>local</p>"));
+        const mime = /^Content-Type:\s*text\/html/im.test(raw);
+        console.log(name, "html/mime/attachments", html, mime, m.attachments?.length ?? 0);
+        assert.deepEqual([html, mime, m.attachments?.length ?? 0], [expectedHtml, expectedHtml, 0]);
+      }
       const to = m.to?.map(x => x.email);
       const cc = (m.cc ?? []).map(x => x.email);
       console.log(name,"header counts",to?.length,cc.length,"ledger counts",rows[0].to_list.length,rows[0].cc_list.length);
@@ -400,10 +427,21 @@ async function suite({ admin, env, keys, bindings, bind, boxes, domain, state: {
     console.log(name, "single=1 accepted ids=2 inbox=1 direct=0");
     return response;
   }
+  let complete = false;
   try {
     const address = await app.listen({ port: 0, host: "127.0.0.1" });
     const client = new TorchLinkGatewayClient({ botCredential: credential, bffUrl: address, timeoutMs: 12000 });
     const tool = (name, args) => dispatchToolCall(client, "torchlink_" + name, args);
+    if (repair) {
+      await windows.cut("before approvals");
+      await repairedApproval({ web, store, db, n, observer, execute,
+        takeover: () => verify("human-pending", () => ok(sendWeb())) });
+      await repairDrafts({ db, store, observer, tool, verify, copy: boxes[2].sender_address, n, mail,
+        readParams: () => paramsSeen });
+      await repairCalendar({ tool, mail, n, verify, observer, providerCalls: () => kernelCalls, events, db });
+      complete = true;
+      return;
+    }
     const root = "ogw:" + key();
     const names = ["ogw:" + key(),"ogw:" + key()];
     const winners = await Promise.all(names.map(alias => store.reserveOutbound(scope, [alias,root], key(), { nonce:key() })));
@@ -576,9 +614,17 @@ async function suite({ admin, env, keys, bindings, bind, boxes, domain, state: {
     console.log("logout isolated; offboard caller-only");
   } finally {
     await app.close();
+    if (complete) {
+      await windows.cut("after close");
+      console.log("repair totals", n("batch"), n("readOnly"), direct, observer.seen);
+      const businessReads = windows.finish();
+      assert.deepEqual([n("batch"), businessReads, direct, observer.seen.revoke], [11, 13, 0, 0]);
+    }
   }
 }
-exercise((ctx) => controlPlane((db) => suite(ctx, db))).catch((e) => {
+const repair = process.argv.includes("--stage22r3");
+const windows = repair ? watchRepair() : undefined;
+exercise((ctx) => controlPlane((db) => suite(ctx, db))).then(() => windows?.checkTail()).catch((e) => {
   console.error(
     "BFF_DEV_FAIL",
     e.code ?? e.name,
@@ -590,3 +636,246 @@ exercise((ctx) => controlPlane((db) => suite(ctx, db))).catch((e) => {
   if (typeof e.actual === "number" && typeof e.expected === "number") console.error(e.actual, e.expected);
   process.exitCode = 1;
 });
+
+// Only explicit repair runs use these observers. Provision and revocation never reach management APIs.
+function repairHarness(store, db, kernel, account) {
+  const seen = { notify: 0, provision: 0, revoke: 0, commit: 0, rollback: 0, discard: 0, reread: 0,
+    delete: 0, deleted: 0, prior: 0, latest: 0, create: 0, versions: 0 };
+  const notifier = new InboundMailWebhookDispatcher();
+  notifier.hasMailbox = mailbox => mailbox === receiver;
+  notifier.notifyMailReceived = () => { seen.notify++; };
+  let unblock;
+  const together = new Promise(resolve => { unblock = resolve; });
+  kernel.provisionBotAccount = async () => {
+    seen.provision++;
+    if (seen.provision === 2) unblock();
+    const timer = AbortSignal.timeout(5000);
+    await Promise.race([together, new Promise((_, reject) =>
+      timer.addEventListener("abort", () => reject(Error("approval barrier"))))]);
+    return { stalwartAccountId: account, provisionedMailbox: sender, fresh: false };
+  };
+  kernel.revokeBotCredentialsParallel = async () => { seen.revoke++; throw Error("unexpected compensation"); };
+  store.commitBotApprovalAtomic = input => new PgBffStore({
+    async connect() {
+      const c = await db.connect();
+      let lost = false;
+      return {
+        async query(sql, ...args) {
+          if (lost && sql === "ROLLBACK") {
+            seen.rollback++;
+            throw Error("rollback disconnected");
+          }
+          const result = await c.query(sql, ...args);
+          if (sql === "COMMIT" && result.command === "COMMIT") {
+            seen.commit++;
+            lost = true;
+            throw Error("commit reply lost");
+          }
+          return result;
+        },
+        release(discard) {
+          if (lost && discard) seen.discard++;
+          c.release(discard);
+          if (lost) throw Error("discard acknowledgement lost");
+        },
+      };
+    },
+  }).commitBotApprovalAtomic(input);
+  const getBot = store.getBot.bind(store);
+  store.getBot = async (...args) => {
+    if (seen.discard) seen.reread++;
+    return getBot(...args);
+  };
+  const drafts = new PgBffStore({
+    query: db.query.bind(db),
+    async connect() {
+      const c = await db.connect();
+      return {
+        release: () => c.release(),
+        async query(sql, ...args) {
+          const r = await c.query(sql, ...args);
+          if (sql.startsWith("DELETE FROM compose_drafts")) {
+            seen.delete++;
+            seen.deleted += r.rowCount;
+          }
+          return r;
+        },
+      };
+    },
+  });
+  let edit;
+  store.getDraftRecord = async (...args) => {
+    const record = await drafts.getDraftRecord(...args);
+    if (record && args[1] === edit) {
+      edit = undefined;
+      const change = await db.query(
+        "UPDATE compose_drafts SET body='revision', updated_at=updated_at WHERE draft_id=$1", [args[1]]);
+      seen.edited = change.rowCount;
+    }
+    return record;
+  };
+  for (const [method, name] of [["claimInternalIdempotencyKey", "prior"],
+    ["getLatestCalendarInvitationByUidInScope", "latest"], ["createCalendarInvitationTransactional", "create"],
+    ["previewVersions", "versions"]]) {
+    const call = store[method].bind(store);
+    store[method] = (...args) => { seen[name]++; return call(...args); };
+  }
+  return { seen, notifier, race(id) { edit = id; } };
+}
+
+async function repairedApproval({ web, store, db, n, observer, execute, takeover }) {
+  const { seen } = observer;
+  await db.query("UPDATE bot_identities SET lifecycle_state='pending_approval' WHERE bot_id='dev'");
+  const approve = () => web("bots/dev/approve", {}, key());
+  const pair = await Promise.all([approve(), approve()]);
+  await windows.cut("concurrent approval");
+  const statuses = pair.map(r => r.statusCode).sort();
+  const review = pair.some(r => r.statusCode === 503 && r.json().code === "APPROVAL_UNCONFIRMED" &&
+    r.json().review === "BINDING_PENDING" && !r.json().oneTimeBindingToken);
+  const tokens = await store.listBotBindingTokens(scope, "dev");
+  const again = new PgBffStore(db);
+  const bot = await again.getBot(scope, "dev");
+  const guard = bindingGuard(bot);
+  const marker = () => again.getInternalIdempotencyKey(scope, guard.idempotencyKey);
+  const pending = await marker();
+  console.log("approval", statuses, "review", review, "tokens", tokens.length, "guard", pending?.statusCode, seen);
+  assert.deepEqual(statuses, [409, 503]);
+  assert(review && pending?.statusCode === 0 && pending.requestHash === guard.requestHash);
+  assert.deepEqual([seen.provision, seen.commit, seen.rollback, seen.discard, seen.reread, seen.revoke, tokens.length],
+    [2, 1, 1, 1, 1, 0, 1]);
+  const posted = n("batch");
+  const unavailable = await execute("send_email", { to: [receiver], subject: key(), bodyText: "test", effect_key: key() });
+  await windows.cut("blocked send");
+  const repeat = await approve();
+  await windows.cut("repeat approval");
+  console.log("blocked before review", unavailable.statusCode, repeat.statusCode, n("batch") - posted);
+  assert.deepEqual([unavailable.statusCode, repeat.statusCode, n("batch") - posted], [403, 409, 0]);
+  await takeover();
+  const confirmation = await web("bots/dev/confirm-binding", {});
+  await windows.cut("admin review", "review");
+  const after = await marker();
+  const final = (await store.listBotBindingTokens(scope, "dev")).length;
+  console.log("approval recheck", unavailable.statusCode, repeat.statusCode, confirmation.statusCode,
+    "guard", after.statusCode, "tokens", final, "batch", n("batch") - posted);
+  assert.deepEqual([unavailable.statusCode, repeat.statusCode, confirmation.statusCode], [403, 409, 200]);
+  assert(confirmation.json().bound && after.requestHash === guard.requestHash && after.statusCode === 200);
+  assert.deepEqual([seen.provision, seen.revoke, final, n("batch") - posted], [2, 0, 1, 1]);
+}
+
+async function repairDrafts({ db, store, observer, tool, verify, copy, n, mail, readParams }) {
+  const { seen } = observer;
+  const threads = async () => Number((await db.query("select count(*) from mail_threads")).rows[0].count);
+  for (const field of ["draftId", "templateId", "replyToThreadId"]) {
+    const prior = readParams().count;
+    const blocked = await tool("send_email", { ...mail(), [field]: " " }).then(() => false, e => e.name === "InvalidToolParamsError");
+    await windows.cut("blank " + field);
+    console.log("invalid input", field, blocked, "requests", readParams().count - prior);
+    assert(blocked && readParams().count === prior);
+  }
+  let ordinal = 1; // The human takeover is first.
+  for (const [name, override, copies, consume] of [
+    ["clear-html", { bodyHtml: "" }, 0, 0],
+    ["empty-files", { attachments: [] }, 0, 0],
+    ["duplicate-to", {}, 0, 0],
+    ["duplicate-cc", {}, 1, 0],
+    ["regroup", { to: [receiver], cc: [copy] }, 1, 0],
+    ["same-time", {}, 0, 0],
+    ["original", {}, 0, 1],
+  ]) {
+    const draftId = await seedDraft(db, mail().subject);
+    const to = name === "duplicate-to" ? receiver + "; " + receiver.toUpperCase() : name === "regroup" ? copy : receiver;
+    const cc = name === "duplicate-cc" ? copy + ", " + copy.toUpperCase() : name === "regroup" ? receiver : null;
+    const metadata = JSON.stringify({ __torchlink_draft_meta__: { bodyHtml: "<p>local</p>" } });
+    await db.query("UPDATE compose_drafts SET sender_mode='bot',bot_id='dev',to_addr=$2,cc_addr=$3," +
+      "per_vendor_overrides_json=$4 WHERE draft_id=$1", [draftId, to, cc, metadata]);
+    const frozen = await store.getDraftRecord(scope, draftId);
+    assert(frozen.draft.bodyHtml === "<p>local</p>" && frozen.draft.to === to && (frozen.draft.cc ?? null) === cc);
+    const params = { draftId, effect_key: key(), ...override };
+    const before = { ...seen, threads: await threads(), http: readParams().count };
+    const racing = name === "same-time";
+    if (racing) observer.race(draftId);
+    const send = () => tool("send_email", params);
+    const answer = await verify("draft-" + name, send, 1 + copies, name !== "clear-html");
+    const dto = JSON.parse(answer.content[0].text);
+    const left = await store.getDraftRecord(scope, draftId);
+    const deltas = async () => [seen.notify - before.notify, seen.delete - before.delete,
+      seen.deleted - before.deleted, (await threads()) - before.threads];
+    const facts = await deltas();
+    const http = readParams();
+    const consumed = Number(dto.draftIdConsumed === draftId);
+    console.log("draft", name, "input", http.count - before.http, http.html, http.emptyFiles,
+      "accepted", dto.deliveryStatus === "accepted", "remain", Number(!!left), "consumed", consumed,
+      "notify/delete/rows/thread", facts);
+    assert(!answer.isError && dto.deliveryStatus === "accepted" && dto.draftIdConsumed === (consume ? draftId : null));
+    assert.deepEqual([http.count - before.http, http.html, http.emptyFiles], [1, name === "clear-html", name === "empty-files"]);
+    assert.deepEqual(facts, [1, Number(racing || consume), consume, 1]);
+    assert.equal(Number(!!left), 1 - consume);
+    if (racing) assert(seen.edited === 1 && left.draft.body === "revision");
+    else if (left) assert.deepEqual(left.draft, frozen.draft);
+    assert.deepEqual(dto.to, [receiver]);
+    assert.deepEqual(dto.cc, copies ? [copy] : []);
+    await windows.cut(name + " before replay");
+    const posted = n("batch"), gets = n("readOnly");
+    const replay = await send();
+    await windows.cut(name + " replay", "draft", ++ordinal);
+    const result = JSON.parse(replay.content[0].text);
+    const same = result.first === false && result.submissions?.[0]?.effect_key === params.effect_key;
+    const now = await deltas();
+    console.log("draft replay", name, same, "post/get", n("batch") - posted, n("readOnly") - gets, now);
+    assert(same && replay.isError && result.submissions[0].state === "accepted");
+    assert.deepEqual([n("batch") - posted, n("readOnly") - gets], [0, 1]);
+    assert.deepEqual(now, facts);
+    assert.deepEqual((await store.getDraftRecord(scope, draftId))?.draft, left?.draft);
+  }
+}
+
+async function repairCalendar({ tool, mail, n, verify, observer, providerCalls, events, db }) {
+  const entries = [];
+  const { seen } = observer;
+  let invitationId;
+  const counts = () => [n("batch"), n("readOnly"), providerCalls(), seen.prior, seen.latest, seen.create, seen.versions];
+  for (const mode of ["create", "update", "cancel"]) {
+    const payload = mode === "create" ? {
+      mode, title: mail().subject, startIso: "2027-08-04T10:00:00Z", endIso: "2027-08-04T10:30:00Z",
+      timeZone: "UTC", attendees: [{ email: receiver }], attendeeVisibility: "isolated",
+    } : { mode, invitationId, ...(mode === "update" ? { title: mail().subject } : {}) };
+    const preview = await tool("preview_calendar_invitation", payload);
+    await windows.cut(mode + " preview");
+    const { icalUid, previewDigest, sequence } = JSON.parse(preview.content[0].text);
+    console.log("preview", mode, !preview.isError, sequence, Boolean(icalUid && previewDigest));
+    assert(!preview.isError && icalUid && previewDigest && sequence === entries.length);
+    const submit = () => tool("confirm_calendar_invitation", { ...payload, icalUid, previewDigest, idempotencyKey: key() });
+    const before = counts();
+    const result = await verify("ics-" + mode, submit);
+    const dto = JSON.parse(result.content[0].text);
+    const first = counts().map((x, i) => x - before[i]);
+    const effect = dto.attendees?.[0]?.deliveryError?.split(" ")[0];
+    const valid = /^[0-9a-f]{64}$/.test(effect);
+    console.log("first missing sequence", mode, dto.sequence, dto.pendingCount, valid, first);
+    assert(!result.isError && valid && dto.invitationId && dto.pendingCount === 0 && dto.sequence === sequence);
+    assert.equal(dto.method, mode === "cancel" ? "CANCEL" : "REQUEST");
+    assert.equal(dto.status, mode === "cancel" ? "cancelled" : "sent");
+    assert.deepEqual(first, [1, 0, 1, 1, 1, 1, 1]);
+    entries.push({ mode, submit, effect, ordinal: 9 + entries.length });
+    invitationId = dto.invitationId;
+  }
+  const versions = async () => (await db.query("SELECT sequence,method,status FROM calendar_invitations ORDER BY sequence")).rows;
+  const initial = await versions();
+  assert.deepEqual(initial.map(r => r.sequence), [0, 1, 2]);
+  for (const { mode, submit, effect, ordinal } of entries) {
+    await windows.cut(mode + " before history");
+    const start = events.length;
+    const before = counts();
+    const concurrent = await Promise.all([submit(), submit()]);
+    await windows.cut(mode + " history", "history", ordinal);
+    const replay = concurrent.map(r => JSON.parse(r.content[0].text));
+    const deltas = counts().map((x, i) => x - before[i]);
+    const confirmed = replay.every(v => v.first === false && v.pendingCount === 0 && v.effect_key === effect &&
+      v.submissions?.length === 1 && v.submissions[0].effect_key === effect && v.submissions[0].state === "accepted");
+    console.log("historical replay", mode, "confirmed", confirmed, "post/get/provider/legacy/latest/create/preview", deltas);
+    verifyReads(events.slice(start), "tool", 2, 0);
+    assert(confirmed);
+    assert.deepEqual(deltas, [0, 2, 0, 0, 0, 0, 2]);
+    assert.deepEqual(await versions(), initial);
+  }
+}

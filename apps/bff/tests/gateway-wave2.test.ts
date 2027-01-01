@@ -5,6 +5,10 @@ import { Readable } from 'node:stream';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import cookie from '@fastify/cookie';
 import Fastify from 'fastify';
+import { TorchLinkGatewayClient } from '../../../packages/mcp-server/src/gateway-client';
+import { dispatchToolCall } from '../../../packages/mcp-server/src/tools';
+
+import { registerBotRoutes } from '../src/routes/bots';
 import { registerMailRoutes } from '../src/routes/mail';
 import { registerBotGatewayRoutes } from '../src/routes/bot-gateway';
 import { deliverCalendarInvitationBatch } from '../src/calendar/invitation-service';
@@ -483,5 +487,385 @@ test.each(['INTENT_MISMATCH', 'PREP_FAILED', 'partial'])('Web keys and approval/
       expect(response.json().actions[0].statusDetail).toContain('全部投递失败');
     }
     expect(store.saveMailThread).not.toHaveBeenCalled();
+  } finally { await app.close(); }
+});
+
+const executePath = '/api/v1/internal/bot-gateway/execute';
+async function loopback(app: ReturnType<typeof Fastify>) {
+  const bffUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+  const client = new TorchLinkGatewayClient({ bffUrl, botCredential: randomUUID(), timeoutMs: 5000 });
+  return (action: string, input: object) => dispatchToolCall(client, 'torchlink_' + action, input);
+}
+
+test.each([
+  ['original HTML', {}, {}, 1, true],
+  ['empty HTML', {}, { bodyHtml: '' }, 0, false],
+  ['empty attachments', {}, { attachments: [] }, 0, true],
+  ['duplicate To', { to: 'TO@example.test ; to@example.test,other@example.test' }, {}, 0, true],
+  ['duplicate Cc', { cc: 'copy@example.test， COPY@example.test ; cc@example.test' }, {}, 0, true],
+  ['unprovable Bcc', { bcc: ['blind@example.test'] }, {}, 0, true],
+  ['reordered To', {}, { to: ['other@example.test', 'to@example.test'] }, 0, true],
+  ['reordered Cc', {}, { cc: ['cc@example.test', 'copy@example.test'] }, 0, true],
+  ['missing group', {}, { cc: [] }, 0, true],
+  ['regrouped', {}, { to: ['to@example.test', 'copy@example.test'], cc: ['other@example.test'] }, 0, true],
+] as const)('MCP draft %s preserves overrides, cardinality and order through BFF', async (_, saved, input, consumed, html) => {
+  const { store, proxy, direct } = await fixture();
+  const app = Fastify();
+  const consume = vi.fn(async () => true);
+  const notify = vi.fn();
+  const calls: unknown[] = [];
+  const to = ['to@example.test', 'other@example.test'];
+  const cc = ['copy@example.test', 'cc@example.test'];
+  const draft = { mode: 'new', botId: 'b', senderMode: 'bot', attachments: [], cc: cc.join(','),
+    to: to.join(','), subject: 'test', body: 'plain', bodyHtml: '<p>html</p>', ...saved };
+  store.getDraftRecord = async () => ({ draft, consumeFrozen: consume });
+  app.addHook('preHandler', async req => { calls.push((req.body as { params: unknown }).params); });
+  registerBotGatewayRoutes(app, { store, kernel: proxy, security: {} as never,
+    inboundMailNotifier: { hasMailbox: () => true, notifyMailReceived: notify } as never });
+  try {
+    const tool = await loopback(app);
+    const args = { draftId: 'draft', ...input };
+    const recipients = 'to' in input ? input.to : to;
+    const copies = 'cc' in input ? input.cc : cc;
+    replies.push({ recipient_summary: { ...a, accepted: copies.length + 1 } });
+    const answer = await tool('send_email', args);
+    expect(calls).toEqual([args]);
+    expect(answer.isError).not.toBe(true);
+    expect(JSON.parse(answer.content[0].text)).toMatchObject({
+      draftIdConsumed: consumed ? 'draft' : null, deliveryStatus: 'accepted',
+    });
+    expect(packets.map(p => p.intent.to)).toEqual(recipients.map(address => [address]));
+    expect(packets.map(p => p.intent.cc)).toEqual([copies, []]);
+    for (const packet of packets) expect(packet.intent).toMatchObject({
+      bcc: [], attachments: [], body_text: 'plain', body_html: html ? draft.bodyHtml : null,
+    });
+    const replay = await tool('send_email', args);
+    expect(JSON.parse(replay.content[0].text).first).toBe(false);
+    expect(calls).toEqual([args, args]);
+    expect([posts, gets]).toEqual([2, 2]);
+    expect(consume).toHaveBeenCalledTimes(consumed);
+    expect(notify).toHaveBeenCalledTimes(recipients.length + copies.length);
+    expect(store.saveMailThread).toHaveBeenCalledTimes(1);
+    expect(direct).not.toHaveBeenCalled();
+  } finally { await app.close(); }
+});
+
+test('MCP rejects blank IDs before HTTP and overlapping groups before submission', async () => {
+  const { store, proxy } = await fixture();
+  const app = Fastify();
+  const calls = vi.fn();
+  app.addHook('preHandler', async () => { calls(); });
+  registerBotGatewayRoutes(app, { store, kernel: proxy, security: {} as never });
+  try {
+    const tool = await loopback(app);
+    const args = { to: ['to@example.test'], subject: 'test', bodyText: 'plain' };
+    for (const field of ['draftId', 'templateId', 'replyToThreadId']) {
+      for (const value of ['', '  ', null]) {
+        await expect(tool('send_email', { ...args, [field]: value })).rejects.toMatchObject({ name: 'InvalidToolParamsError' });
+      }
+    }
+    expect(calls).not.toHaveBeenCalled();
+    expect((await tool('send_email', { ...args, cc: ['TO@example.test'] })).isError).toBe(true);
+    expect(calls).toHaveBeenCalledTimes(1);
+    expect([posts, gets]).toEqual([0, 0]);
+  } finally { await app.close(); }
+});
+
+test.each(['create', 'update', 'cancel'])('008 restores omitted sequence before any reservation for %s', async mode => {
+  const { store, bot, reply, message, rows } = await fixture();
+  const method = mode === 'cancel' ? 'CANCEL' : 'REQUEST';
+  const digest = 'd'.repeat(64);
+  const calendar = { uid: 'uid', sequence: undefined, method, digest };
+  const restore = vi.fn(async (): Promise<number[]> => []);
+  store.previewVersions = restore;
+  const reserve = vi.spyOn(store, 'reserveOutbound');
+  const open = (legacy: string) => openBatch({ store, scope, bot } as Parameters<typeof openBatch>[0],
+    sender, 'confirm_calendar_invitation', { mode, idempotencyKey: legacy }, { legacy, calendar }, reply as never);
+  const first = (await open('original'))!;
+  expect(restore).toHaveBeenCalledWith(scope, sender, 'uid', method, digest);
+  expect(await first.calendar('uid', 3, method, digest)).toBe(false);
+  expect(await first.prepare([message(), message()])).toBe(true);
+  const [, names] = reserve.mock.calls[0] as [unknown, string[]];
+  expect(names).toHaveLength(3);
+  const root = names[2].slice(4);
+  restore.mockResolvedValue([3]);
+  const replay = await Promise.all(['left', 'right'].map(open));
+  expect(replay).toEqual([undefined, undefined]);
+  expect(reply.send).toHaveBeenCalledTimes(2);
+  for (const [body] of reply.send.mock.calls) {
+    expect(body.result).toMatchObject({ first: false, effect_key: root, pendingCount: 0 });
+    expect(body.result.submissions.map((s: { effect_key: string }) => s.effect_key))
+      .toEqual((rows.get(names[2]) as { responseJson: { entries: { effect_key: string }[] } })
+        .responseJson.entries.map(e => e.effect_key));
+  }
+  restore.mockResolvedValueOnce([3, 7]);
+  await expect(open('ambiguous')).rejects.toThrow('UNCONFIRMED');
+  for (const k of names) {
+    const row = rows.get(k) as { responseJson: { nonce: string } };
+    const nonce = row.responseJson.nonce;
+    row.responseJson.nonce = 'b'.repeat(64);
+    await expect(open('inconsistent')).rejects.toThrow('UNCONFIRMED');
+    row.responseJson.nonce = nonce;
+  }
+  rows.delete(names[2]);
+  await expect(open('partial')).rejects.toThrow('UNCONFIRMED');
+  rows.clear();
+  await expect(open('missing')).rejects.toThrow('UNCONFIRMED');
+  expect(reserve).toHaveBeenCalledTimes(1);
+  expect([posts, gets]).toEqual([0, 4]);
+});
+
+test('008 preview lookup limits by all dimensions and never chooses the newest match', async () => {
+  const query = vi.fn(async (_sql: string, _params: unknown[]) => ({ rows: [{ sequence: 0 }, { sequence: 6 }] }));
+  const store = new PgBffStore({ query } as never);
+  expect(await store.previewVersions(scope, sender, 'uid', 'CANCEL', 'AB')).toEqual([0, 6]);
+  const [sql, values] = query.mock.calls[0];
+  expect(sql.replace(/\s+/g, ' ')).toBe('SELECT sequence FROM calendar_invitations WHERE tenant_id=$1 AND legal_entity_id=$2 AND project_id=$3 AND organizer_email=$4 AND ical_uid=$5 AND method=$6 AND preview_digest=$7 LIMIT 2');
+  expect(values).toEqual([...Object.values(scope), sender, 'uid', 'CANCEL', 'ab']);
+});
+
+test.each(['rollback error', 'release error', 'both', 'no command'])('approval loses COMMIT and %s', async mode => {
+  const stages: string[] = [];
+  const release = vi.fn((_destroy?: boolean) => {
+    stages.push('release');
+    if (['both', 'release error'].includes(mode)) throw Error('release failed');
+  });
+  const store = new PgBffStore({ connect: async () => ({
+    release,
+    async query(sql: string) {
+      stages.push(sql.split(/\s/)[0]);
+      if (sql === 'COMMIT' && mode !== 'no command') throw Error('disconnected');
+      if (sql === 'ROLLBACK' && ['both', 'rollback error'].includes(mode)) throw Error('rollback failed');
+      return { rowCount: 1, command: sql === 'COMMIT' ? undefined : sql };
+    },
+  }) } as never);
+  const result = store.commitBotApprovalAtomic({ scope, bot: { record: { id: 'test' } }, bindingToken: {},
+    outbound: { idempotencyKey: 'ogw:binding:test', requestHash: 'digest' } } as never);
+  await expect(result).rejects.toThrow('APPROVAL_UNCONFIRMED');
+  expect(stages).toEqual(['BEGIN', 'UPDATE', 'INSERT', 'INSERT', 'COMMIT', 'ROLLBACK', 'release']);
+  expect(release).toHaveBeenCalledExactlyOnceWith(true);
+});
+
+test('revocation while binding is unconfirmed preserves the pending guard', async () => {
+  const { bot, store, rows, open } = await fixture();
+  const subject = bot as Parameters<typeof bindingGuard>[0];
+  const guard = bindingGuard(subject);
+  rows.set(guard.idempotencyKey, { ...guard, statusCode: 0, routeKey: 'ogw/bind' });
+  await expect(registerBox(store, subject, async () => {
+    store.getBot = async () => ({ ...bot, fencingEpoch: 2, record: { ...bot.record, status: 'disabled' } });
+    return { account_id: 'a', identity_id: 'i', policy_id: 'p' };
+  })).rejects.toThrow('REVOKED');
+  expect(rows.get(guard.idempotencyKey)).toMatchObject({ statusCode: 0 });
+  await expect(open()).rejects.toThrow('REVOKED');
+  expect([posts, gets]).toEqual([0, 0]);
+});
+
+test.each(['first', 'after accepted', 'random refusal'])('real MCP client exposes only usable evidence: %s', async mode => {
+  const { store, proxy, direct } = await fixture();
+  const app = Fastify();
+  const count = vi.fn();
+  app.addHook('preHandler', async () => { count(); });
+  registerBotGatewayRoutes(app, { store, kernel: proxy, security: {} as never });
+  try {
+    const tool = await loopback(app);
+    const rejected = mode === 'random refusal';
+    const success = mode === 'after accepted';
+    if (success) replies.push({});
+    replies.push({ failure: rejected ? 'PREP_FAILED' : 'INTENT_MISMATCH' });
+    const to = rejected ? ['first@example.test'] : ['first@example.test', 'next@example.test', 'last@example.test'];
+    const args = { to, subject: 'not-for-display', bodyText: 'private-body' };
+    const answer = await tool('send_email', args);
+    expect(answer.isError).toBe(true);
+    expect(count).toHaveBeenCalledTimes(1);
+    const text = answer.content[0].text;
+    expect(text).not.toMatch(/not-for-display|private-body|@|uploadedAttachment|rfc822MessageId/);
+    const result = JSON.parse(text);
+    expect(result.statusCode).toBe(rejected ? 502 : 409);
+    expect(result.notice).toContain('勿重发');
+    expect(result.submissions).toHaveLength(to.length);
+    const keys = result.submissions.map((e: { effect_key: string }) => e.effect_key);
+    expect(keys.every((k: string) => /^[0-9a-f]{64}$/.test(k))).toBe(true);
+    expect(new Set(keys).size).toBe(to.length);
+    expect(result.submissions.map((s: { outcome: string }) => s.outcome)).toEqual(
+      rejected ? ['rejected'] : success ? ['accepted', 'in_flight_unknown', 'NOT_ATTEMPTED']
+        : ['in_flight_unknown', 'NOT_ATTEMPTED', 'NOT_ATTEMPTED']);
+    if (success) expect(result.submissions[0]).toMatchObject({
+      action_id: expect.stringMatching(/^[\da-f-]{36}$/), stalwartSubmissionId: 's',
+    });
+    expect([posts, gets]).toEqual([success ? 2 : 1, 0]);
+    expect(store.saveMailThread).not.toHaveBeenCalled();
+    expect(direct).not.toHaveBeenCalled();
+  } finally { await app.close(); }
+});
+
+test.each([409, 502])('real HTTP %s projects only validated receipt fields, keeps lookup isolated', async status => {
+  const app = Fastify();
+  const id = randomUUID();
+  const hidden = 'private-payload';
+  const first = { deliveryError: effect + ' ' + id + ' ' + hidden, deliveryStatus: 'sent',
+    stalwartSubmissionId: 'sid_02', uploadedAttachmentBlobIds: { file: hidden }, body: hidden, bcc: [hidden] };
+  const conflict = { deliveryStatus: 'pending', deliveryError: '2'.repeat(64) + ' 请按原键人工核查，勿重发 INTENT_MISMATCH' };
+  const last = { detail: '3'.repeat(64) + ' 请按原键人工核查，勿重发 NOT_ATTEMPTED', body: hidden };
+  let payload: unknown;
+  const calls: string[] = [];
+  app.post(executePath, async (req, reply) => {
+    const { action, params } = req.body as { action: string; params: { effect_key?: string } };
+    calls.push(action);
+    if (action === 'lookup_action' && params.effect_key === effect) {
+      return { result: { ...actionResult, action_id: id } };
+    }
+    return reply.code(status).send(payload);
+  });
+  const actionResult = action(effect);
+  try {
+    const tool = await loopback(app);
+    const confirm = { mode: 'cancel', invitationId: 'i', previewDigest: effect, idempotencyKey: randomUUID() };
+    for (const nested of [true, false]) {
+      const rows = { submissions: [first, conflict, last], pendingCount: 2, bcc: [hidden] };
+      payload = { message: hidden, reason: hidden, ...nested ? { result: rows } : rows };
+      const answer = await tool('confirm_calendar_invitation', confirm);
+      expect(answer.isError).toBe(true);
+      expect(answer.content[0].text).not.toContain(hidden);
+      const result = JSON.parse(answer.content[0].text);
+      expect(result).toEqual({ error: 'HTTP ' + status, statusCode: status, pendingCount: 2,
+        notice: '请按原键人工核查，勿重发', submissions: [
+          { effect_key: effect, action_id: id, outcome: 'sent', stalwartSubmissionId: 'sid_02' },
+          { effect_key: '2'.repeat(64), outcome: 'pending' },
+          { effect_key: '3'.repeat(64), outcome: 'NOT_ATTEMPTED' },
+        ] });
+      const checked = await tool('lookup_action', { effect_key: result.submissions[0].effect_key });
+      expect(checked.isError).toBe(false);
+      expect(JSON.parse(checked.content[0].text).action_id).toBe(id);
+    }
+    payload = { submissions: [null, { effect_key: hidden }, { effect_key: effect, action_id: hidden,
+      jmap_submission_id: 'invalid@' + hidden, outcome: hidden, mapping: hidden }], pendingCount: 51, message: hidden };
+    const bad = await tool('confirm_calendar_invitation', confirm);
+    expect(bad.isError).toBe(true);
+    expect(bad.content[0].text).not.toMatch(/private-payload|pendingCount/);
+    expect(JSON.parse(bad.content[0].text).submissions).toEqual([
+      { outcome: 'in_flight_unknown' }, { outcome: 'in_flight_unknown' },
+      { effect_key: effect, outcome: 'in_flight_unknown' },
+    ]);
+    payload = { reason: 'preview_digest_mismatch', message: hidden };
+    const plain = await tool('confirm_calendar_invitation', confirm);
+    expect(plain.isError).toBe(true);
+    expect(JSON.parse(plain.content[0].text)).toEqual({ error: 'HTTP ' + status, statusCode: status,
+      notice: '请按原键人工核查，勿重发', blockedBy: 'preview_digest_mismatch' });
+    const missed = await tool('lookup_action', { effect_key: '0'.repeat(64) });
+    expect(missed.isError).toBe(true);
+    expect(Object.keys(JSON.parse(missed.content[0].text)).sort()).toEqual(['code', 'message', 'retryable']);
+    expect(calls).toEqual(['confirm_calendar_invitation', 'lookup_action', 'confirm_calendar_invitation',
+      'lookup_action', 'confirm_calendar_invitation', 'confirm_calendar_invitation', 'lookup_action']);
+  } finally { await app.close(); }
+});
+
+test.each(['pending', 'winner', 'revoked'] as const)('approval readback %s never compensates an existing account or signs again', async phase => {
+  const { store, proxy, rows, bot } = await fixture();
+  const app = Fastify();
+  await app.register(cookie);
+  const provision = vi.fn(async () => ({ stalwartAccountId: 'origin', provisionedMailbox: sender, fresh: false }));
+  const revoke = vi.fn(async () => []);
+  const publish = vi.fn(async () => ({ account_id: 'a', identity_id: 'i', policy_id: 'p' }));
+  Object.assign(proxy, { provisionBotAccount: provision, revokeBotCredentialsParallel: revoke });
+  const pending = { ...bot, record: { ...bot.record, status: 'pending_approval', e2PublicCard: {}, forbidden: [],
+    changes: [], businessCard: {} } };
+  let current = pending;
+  const principal = { principal_id: 'human', tenant_id: scope.tenantId, legal_entity_id: scope.legalEntityId,
+    project_id: scope.projectId, authorized_project_ids: [scope.projectId], name: 'Manager', userId: 'test',
+    roles: ['manager'], primaryRole: 'manager', status: 'active', mailboxAddress: sender };
+  const read = vi.fn(async () => current);
+  const save = vi.fn(async () => {
+    if (phase !== 'pending') {
+      const marker = bindingGuard(bot as Parameters<typeof bindingGuard>[0]);
+      rows.set(marker.idempotencyKey, { ...marker, routeKey: 'ogw/bind', statusCode: 0 });
+      current = { ...pending, fencingEpoch: phase === 'revoked' ? 2 : 1,
+        record: { ...pending.record, status: phase === 'revoked' ? 'revoked' : 'active' } };
+    }
+    throw Error('APPROVAL_UNCONFIRMED');
+  });
+  Object.assign(store, { getSession: async () => ({ principalId: 'human' }), findPrincipalById: async () => principal,
+    getBot: read, getBotByIdOrExternalId: async () => current, getEnterpriseProfile: async () => ({}),
+    commitBotApprovalAtomic: save });
+  registerBotRoutes(app, { store, kernel: proxy, security: {} as never, publishMailbox: publish });
+  const approve = () => app.inject({ method: 'POST', url: '/api/v1/bots/b/approve', payload: {},
+    headers: { 'x-torchlink-client': 'test', cookie: 'tl_session=' + randomUUID() } });
+  try {
+    const r = await approve();
+    expect(r.statusCode).toBe(503);
+    expect(r.json()).toEqual({ code: 'APPROVAL_UNCONFIRMED',
+      review: phase === 'winner' ? 'BINDING_PENDING' : 'UNKNOWN', message: '请管理员核对审批与绑定，勿重复审批' });
+    expect(read).toHaveBeenCalledExactlyOnceWith(scope, 'b');
+    if (phase !== 'pending') expect((await approve()).statusCode).toBe(409);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(provision).toHaveBeenCalledTimes(1);
+    expect(revoke).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+  } finally { await app.close(); }
+});
+
+test.each(['delivered', 'conflict'])('MCP/BFF sequence-free confirmation %s, rekey and stale-slot checks', async phase => {
+  const { store, proxy, rows, direct } = await fixture();
+  const app = Fastify();
+  const legacy = vi.fn(async () => ({ claimed: true }));
+  const latest = vi.fn(async () => null);
+  const provider = vi.fn(async () => ({ ok: true }));
+  const versions = vi.fn(async (): Promise<number[]> => []);
+  let saved: Record<string, unknown> = {};
+  const create = vi.fn(async (record: Record<string, unknown>) => {
+    saved = record;
+    return { ok: true, invitation: saved };
+  });
+  Object.assign(store, {
+    getLatestCalendarInvitationByUidInScope: latest,
+    previewVersions: versions,
+    findActiveInternalSenderByEmailInLegalEntity: async () => null,
+    listWorkCalendarEvents: async () => [],
+    listCalendarInvitationsByOrganizer: async () => ({ items: [], total: 0 }),
+    claimInternalIdempotencyKey: legacy,
+    releaseInternalIdempotencyKey: async () => {},
+    findActiveDraftOwnerPrincipalId: async () => 'human',
+    createCalendarInvitationTransactional: create,
+    updateCalendarInvitationDeliveryResult: async (_scope: unknown, _id: string, changes: object) => ({ ...saved, ...changes }),
+  });
+  Object.assign(proxy, { providerRecheck: provider, queryPrivateFreeBusy: async () => [] });
+  registerBotGatewayRoutes(app, { store, kernel: proxy, security: {} as never });
+  try {
+    const tool = await loopback(app);
+    const args = { title: 'example', startIso: '2027-08-04T10:00:00Z', endIso: '2027-08-04T10:30:00Z',
+      timeZone: 'UTC', attendees: ['one', 'two', 'three'].map(name => ({ email: name + '@example.test' })) };
+    const preview = await tool('preview_calendar_invitation', args);
+    const { icalUid, previewDigest, sequence } = JSON.parse(preview.content[0].text);
+    expect(sequence).toBe(0);
+    latest.mockClear();
+    const submit = () => tool('confirm_calendar_invitation', { ...args, icalUid, previewDigest, idempotencyKey: randomUUID() });
+    if (phase === 'conflict') replies.push({}, { failure: 'INTENT_MISMATCH' });
+    const first = await submit();
+    const dto = JSON.parse(first.content[0].text);
+    if (phase === 'conflict') {
+      expect(first.isError).toBe(true);
+      expect(dto).toMatchObject({ statusCode: 409, pendingCount: 2 });
+      expect(dto.submissions.map((s: { outcome: string }) => s.outcome)).toEqual(['sent', 'pending', 'NOT_ATTEMPTED']);
+      expect(dto.submissions[0]).toMatchObject({ action_id: expect.stringMatching(/^[0-9a-f-]{36}$/), stalwartSubmissionId: 's' });
+      expect(first.content[0].text).not.toMatch(/@|title|deliveryError|example|rfcMessageId/);
+    } else {
+      expect(first.isError).not.toBe(true);
+      expect(dto).toMatchObject({ status: 'sent', pendingCount: 0, sequence: 0 });
+    }
+    const firstKeys = packets.map(p => (p as unknown as { effect_key: string }).effect_key);
+    versions.mockResolvedValue([0]);
+    const lookups = await Promise.all([submit(), submit()]);
+    for (const answer of lookups) {
+      const replay = JSON.parse(answer.content[0].text);
+      expect(replay).toMatchObject({ first: false, effect_key: firstKeys[0] });
+      expect(replay.submissions).toHaveLength(3);
+    }
+    versions.mockResolvedValueOnce([0, 2]);
+    expect((await submit()).isError).toBe(true);
+    rows.delete('ogw:' + firstKeys[0]);
+    expect((await submit()).isError).toBe(true);
+    for (const call of [provider, legacy, latest, create]) expect(call).toHaveBeenCalledTimes(1);
+    expect(versions).toHaveBeenCalledTimes(5);
+    expect([posts, gets]).toEqual([phase === 'conflict' ? 2 : 3, 6]);
+    expect(direct).not.toHaveBeenCalled();
   } finally { await app.close(); }
 });

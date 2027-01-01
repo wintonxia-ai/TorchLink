@@ -190,7 +190,7 @@ function payload(m: Mail, effect_key: string, shared: ReturnType<typeof parts> |
   return { effect_key, intent_sha256: hash('TL-INTENT/v2', intent), intent, blobs };
 }
 export type Batch = Awaited<ReturnType<typeof openBatch>>;
-type CalendarKey = { uid: string; sequence: number; method: string; digest: string };
+type CalendarKey = { uid: string; sequence: number | undefined; method: string; digest: string };
 type Keys = { effect?: string; legacy?: string | null; draft?: string; web?: string; calendar?: true | CalendarKey };
 export async function openBatch(c: Context, from: string, action: string, raw: object, keys: Keys, reply: FastifyReply) {
   const { store, scope, bot, user } = c;
@@ -220,13 +220,26 @@ export async function openBatch(c: Context, from: string, action: string, raw: o
     root = next;
     preview = alias;
   }
-  if (keys.calendar && keys.calendar !== true) freeze(keys.calendar);
+  let restored = false;
+  if (keys.calendar && keys.calendar !== true) {
+    const { uid, method, digest, sequence } = keys.calendar;
+    if (sequence !== undefined) freeze(keys.calendar);
+    else {
+      const versions = await pg.previewVersions(scope, id.sender_address, uid, method, digest);
+      if (versions.length > 1) return fail(409, 'UNCONFIRMED');
+      if (versions.length) {
+        freeze({ uid, method, digest, sequence: versions[0] });
+        restored = true;
+      }
+    }
+  }
   const child = (i: number) => i ? hash('TL-CHILD/v2', [root, i]) : root;
   const slots = () => [...[...aliases, preview].filter(Boolean).sort(), root].filter(Boolean).map(k => 'ogw:' + k);
   async function existing(own?: RecordData) {
     const names = slots();
     const rows = await pg.outboundSlots(scope, names);
-    if (!rows.length) return own ? fail(409, 'UNCONFIRMED') : false;
+    if (!rows.length) return own || restored ? fail(409, 'UNCONFIRMED') : false;
+    if (keys.calendar && !root) return fail(409, 'UNCONFIRMED');
     for (const row of rows) {
       const r = row.responseJson as RecordData;
       if (row.routeKey !== 'ogw/v2' || row.statusCode !== 202 || r?.source !== 'ogw' || !hex.safeParse(r.root).success) return fail(409, 'UNCONFIRMED');

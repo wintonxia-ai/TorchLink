@@ -82,7 +82,7 @@ import {
 
 export interface PgClientLike {
   query(text: string, values?: unknown[]): Promise<Pick<QueryResult, 'rows' | 'rowCount'>>;
-  release(): void;
+  release(destroy?: boolean): void;
 }
 
 export interface PgPoolLike {
@@ -1904,6 +1904,7 @@ export class PgBffStore implements BffStore {
     input: CommitBotApprovalAtomicInput,
   ): Promise<CommitBotApprovalAtomicResult> {
     const client = await this.pool.connect();
+    let discard = false;
     try {
       await client.query('BEGIN');
       const r = input.bot.record;
@@ -1979,17 +1980,26 @@ export class PgBffStore implements BffStore {
         ],
       );
 
-      const committed = await client.query('COMMIT').catch(error => {
-        if (input.outbound) throw Error('APPROVAL_UNCONFIRMED');
-        throw error;
-      });
-      if (input.outbound && (!('command' in committed) || committed.command !== 'COMMIT')) throw Error('APPROVAL_UNCONFIRMED');
+      discard = true;
+      const committed = await client.query('COMMIT');
+      if (!('command' in committed) || committed.command !== 'COMMIT') throw Error('APPROVAL_UNCONFIRMED');
+      discard = false;
       return { ok: true, bot: structuredClone(input.bot) };
     } catch (err) {
-      await client.query('ROLLBACK');
+      try {
+        const rollback = await client.query('ROLLBACK');
+        if (!('command' in rollback) || rollback.command !== 'ROLLBACK') discard = true;
+      } catch {
+        discard = true;
+      }
+      if (discard) throw Error('APPROVAL_UNCONFIRMED');
       throw err;
     } finally {
-      client.release();
+      try {
+        client.release(discard);
+      } catch {
+        throw Error('APPROVAL_UNCONFIRMED');
+      }
     }
   }
 
@@ -3847,6 +3857,17 @@ export class PgBffStore implements BffStore {
       res.rows[0] as Record<string, unknown>,
       attRes.rows as Record<string, unknown>[],
     );
+  }
+
+  async previewVersions(scope: IsolationScope, organizer: string, uid: string, method: string, digest: string) {
+    const result = await this.pool.query(
+      `SELECT sequence FROM calendar_invitations
+        WHERE tenant_id=$1 AND legal_entity_id=$2 AND project_id=$3
+          AND organizer_email=$4 AND ical_uid=$5 AND method=$6 AND preview_digest=$7
+        LIMIT 2`,
+      [scope.tenantId, scope.legalEntityId, scope.projectId, organizer, uid, method, digest.toLowerCase()],
+    );
+    return result.rows.map(row => Number(row.sequence));
   }
 
   async getLatestCalendarInvitationByUidInScope(

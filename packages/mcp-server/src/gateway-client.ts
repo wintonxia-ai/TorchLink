@@ -61,7 +61,48 @@ export interface GatewayExecuteResponse {
   message?: string;
 }
 
+const effectPattern = /^[0-9a-f]{64}$/;
+const actionPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const deliveryStates = new Set(['accepted', 'rejected', 'in_flight_unknown', 'sent', 'failed', 'pending', 'NOT_ATTEMPTED']);
+
+function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function deliveryReceipt(value: unknown) {
+  const item = record(value);
+  const detail = item.detail ?? item.deliveryError;
+  const tokens = typeof detail === 'string' ? detail.split(' ') : [];
+  const key = item.effect_key ?? tokens[0];
+  if (typeof key !== 'string' || !effectPattern.test(key)) return { outcome: 'in_flight_unknown' };
+  const fields = tokens[0] === key ? tokens : [];
+  const id = item.action_id ?? (fields[1]?.endsWith('勿重发') ? fields[2] : fields[1]);
+  const sid = item.stalwartSubmissionId ?? item.jmap_submission_id;
+  const state = item.outcome ?? item.deliveryStatus;
+  const outcome = typeof state === 'string' && deliveryStates.has(state) ? state : 'in_flight_unknown';
+  return {
+    effect_key: key,
+    action_id: typeof id === 'string' && actionPattern.test(id) ? id : undefined,
+    stalwartSubmissionId: typeof sid === 'string' && /^[a-zA-Z0-9_-]{1,255}$/.test(sid) ? sid : undefined,
+    outcome: fields.at(-1) === 'NOT_ATTEMPTED' ? 'NOT_ATTEMPTED' : outcome,
+  };
+}
+
+function deliveryFailure(payload: unknown, calendar: boolean, draft: boolean) {
+  const top = record(payload);
+  const result = record(top.result);
+  const rows = result.submissions ?? top.submissions ?? (calendar ? result.attendees ?? top.attendees : undefined);
+  const pending = result.pendingCount ?? top.pendingCount;
+  return {
+    notice: (draft ? '保留草稿，' : '') + '请按原键人工核查，勿重发',
+    submissions: Array.isArray(rows) && rows.length <= (calendar ? 50 : 20) ? rows.map(deliveryReceipt) : undefined,
+    pendingCount: calendar && typeof pending === 'number' && Number.isInteger(pending) &&
+      pending >= 0 && pending <= 50 ? pending : undefined,
+  };
+}
+
 export class GatewayHttpError extends Error {
+  readonly receipt?: ReturnType<typeof deliveryFailure>;
   readonly statusCode: number;
   readonly blockedBy?: string;
   readonly errorCode?: string;
@@ -300,6 +341,16 @@ export class TorchLinkGatewayClient {
     }
 
     if (!res.ok) {
+      const calendar = action === 'confirm_calendar_invitation';
+      if ((action === 'send_email' || calendar) && (res.status === 409 || res.status === 502)) {
+        const receipt = deliveryFailure(payload, calendar, Boolean(params?.draftId));
+        const reason = payload?.blockedBy ?? payload?.reason;
+        const allowed = ['preview_digest_mismatch', 'sequence_conflict', 'idempotency_key_conflict',
+          'draft_send_in_progress', 'idempotency_in_progress', 'kernel_rejected'];
+        const blocked = typeof reason === 'string' && allowed.includes(reason) ? reason : undefined;
+        const error = new GatewayHttpError(`HTTP ${res.status}`, res.status, blocked);
+        throw Object.assign(error, { receipt });
+      }
       const serverMsg =
         typeof payload.message === 'string' && payload.message.trim().length > 0
           ? payload.message.trim()

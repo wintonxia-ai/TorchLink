@@ -192,6 +192,7 @@ export interface DeliverCalendarInvitationBatchResult {
   deliveryUpdates: Array<{
     attendeeEmail: string;
     deliveryStatus: CalendarInvitationDeliveryStatus;
+    stalwartSubmissionId?: string;
     deliveryError?: string | null;
     rfcMessageId?: string | null;
   }>;
@@ -341,6 +342,7 @@ export async function deliverCalendarInvitationBatch(
       deliveryUpdates.push({
         attendeeEmail: att.email,
         deliveryStatus: 'sent',
+        stalwartSubmissionId: kernelRes.stalwartSubmissionId,
         deliveryError: input.batch ? kernelRes.detail : null,
         rfcMessageId: kernelRes.rfc822MessageId,
       });
@@ -352,6 +354,7 @@ export async function deliverCalendarInvitationBatch(
         attendeeEmail: att.email,
         deliveryStatus: input.batch && kernelRes.outcome === 'in_flight_unknown' &&
           kernelRes.rejectReason !== 'delivery_failed' ? 'pending' : 'failed',
+        stalwartSubmissionId: kernelRes.stalwartSubmissionId,
         deliveryError: kernelRes.detail,
         rfcMessageId: kernelRes.rfc822MessageId,
       });
