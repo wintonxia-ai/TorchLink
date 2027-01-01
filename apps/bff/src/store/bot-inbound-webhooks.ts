@@ -78,7 +78,7 @@ async function visible(client: PoolClient, d: Delivery) {
         AND NOT EXISTS (SELECT FROM bot_identities WHERE lower(mailbox_address)=lower(m.sender_email))
         AND NOT EXISTS (SELECT FROM principals WHERE lower(mailbox_address)=lower(m.sender_email))
         AND NOT EXISTS (SELECT FROM principals WHERE tenant_id=$1 AND legal_entity_id=$2
-          AND lower(corp_email)=lower(m.sender_email))
+          AND corp_email IS NOT NULL AND lower(corp_email)=lower(m.sender_email))
         AND NOT EXISTS (SELECT FROM enterprise_profiles
           WHERE lower(bot_subdomain)=lower(split_part(m.sender_email,'@',2)))
         AND NOT EXISTS (SELECT FROM mail_send_outbox WHERE ${scope}
@@ -101,11 +101,19 @@ async function apply(client: PoolClient, op: Operation, ready: boolean) {
       const filter = table === 'bot_gateway_credentials' ? ' AND revoked_at IS NULL' : '';
       // Serialize all Bot changes without blocking inbound thread foreign key checks.
       const lock = table === 'bot_identities' ? 'NO KEY UPDATE' : 'UPDATE';
-      await client.query({
-        name: `w25-lock-${table}`,
-        text: `SELECT 1 FROM ${table} WHERE ${owner}${filter} FOR ${lock}`,
-        values: key,
+      // Lock only the Bot owning this incoming message. This can reject, never authorize:
+      // visible() must still read and lock the current message after all three owner locks.
+      const message = table === 'bot_identities' && !result ? delivery : undefined;
+      const owns = message ? ` AND EXISTS (
+        SELECT FROM mail_threads t JOIN mail_messages m USING (tenant_id, legal_entity_id, project_id, thread_id)
+         WHERE t.tenant_id=$1 AND t.legal_entity_id=$2 AND t.project_id=$3 AND t.bot_id=$4
+           AND t.thread_id=$5 AND m.message_id=$6 AND NOT m.outgoing)` : '';
+      const locked = await client.query({
+        name: message ? 'w25-lock-delivery' : `w25-lock-${table}`,
+        text: `SELECT 1 FROM ${table} WHERE ${owner}${filter}${owns} FOR ${lock}`,
+        values: message ? [...key, message.threadId, message.messageId] : key,
       });
+      if (message && locked.rowCount !== 1) throw 409;
       // After the Bot lock, a prior commit can only deny work. Admission still requires
       // fresh binding, message and watermark checks plus an atomic insert below.
       if (table === 'bot_identities' && claim) {
@@ -221,36 +229,54 @@ export class WebhookStore {
     return this.pool.end();
   }
 
-  async run(op: Operation, ready: boolean, signal: AbortSignal) {
-    if (signal.aborted || this.pool.waitingCount >= 6) throw 503;
-    const client = await this.pool.connect().catch(() => {
-      throw 503;
+  async run(op: Operation, ready: boolean, signal: AbortSignal, end = Infinity) {
+    const due = performance.now() + 150;
+    if (signal.aborted || due > end || this.pool.waitingCount >= 6) throw 503;
+    // pg cannot cancel a queued checkout. Keep ownership until the driver settles.
+    const client = await new Promise<PoolClient>((resolve, reject) => {
+      const fail = () => reject(503);
+      const pending = this.pool.connect();
+      signal.addEventListener('abort', fail, { once: true });
+      pending.then(value => {
+        signal.removeEventListener('abort', fail);
+        if (signal.aborted) value.release();
+        else resolve(value);
+      }, () => {
+        signal.removeEventListener('abort', fail);
+        fail();
+      });
+      if (signal.aborted) {
+        signal.removeEventListener('abort', fail);
+        fail();
+      }
     });
     let released = false;
     const cancel = () => {
-      if (!released) client.release(true);
+      if (released) return;
       released = true;
+      client.release(true);
     };
-    const timer = setTimeout(cancel, 150);
+    const timer = setTimeout(cancel, Math.min(150, end - performance.now()));
     signal.addEventListener('abort', cancel, { once: true });
     try {
       signal.throwIfAborted();
+      if (performance.now() >= due) throw Error('checkout expired');
       await client.query('BEGIN');
       if (released) throw 503;
       const value = await apply(client, op, ready);
       if (released) throw 503;
       const commit = await client.query('COMMIT');
       if (released || commit.command !== 'COMMIT') throw 503;
-      client.release();
       released = true;
+      client.release();
       return value;
     } catch (error) {
       const locked = (error as { code?: string } | null)?.code === '55P03';
       if (!released && (typeof error === 'number' || locked)) {
         const rolledBack = await client.query('ROLLBACK').catch(() => null);
         if (!released && rolledBack?.command === 'ROLLBACK') {
-          client.release();
           released = true;
+          client.release();
         }
       }
       cancel();

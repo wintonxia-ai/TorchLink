@@ -60,8 +60,15 @@ function validHost(host: string) {
 export const cancellationMs = 3000 - 32;
 
 export class Deadline {
-  private readonly end = performance.now() + 3000;
+  readonly end = performance.now() + 3000;
   private readonly controller = new AbortController();
+  readonly result = new AbortController();
+
+  invalidate() {
+    this.result.abort();
+    this.cancel();
+  }
+
   readonly signal = this.controller.signal;
   private readonly timer = setTimeout(() => this.cancel(), cancellationMs);
 

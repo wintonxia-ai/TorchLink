@@ -91,7 +91,7 @@ describe('Quickstart bootstrap, boot auto-send lock & Apache-2.0 open-source com
     expect(dummyPgStore.verifyPrincipalPassword(principal, 'WrongPassword999')).toBe(false);
   });
 
-  it('executes SQL migrations 001..009 in ascending order followed by idempotent ON CONFLICT DO NOTHING seeds via runDbInit', async () => {
+  it('executes SQL migrations 001..010 in ascending order followed by idempotent ON CONFLICT DO NOTHING seeds via runDbInit', async () => {
     const { buildQuickstartDemoSeed, listMigrationFiles, runDbInit } = await loadQuickstartModule();
     const migrationsDir = path.join(REPO_ROOT, 'apps', 'bff', 'migrations');
     const migrations = listMigrationFiles(migrationsDir);
@@ -105,6 +105,7 @@ describe('Quickstart bootstrap, boot auto-send lock & Apache-2.0 open-source com
       '007_v29_bot_mcp_credentials.sql',
       '008_v216_calendar_invitations.sql',
       '009_wave25_bot_inbound_webhooks.sql',
+      '010_wave25_principals_corp_email_idx.sql',
     ]);
 
     const executedSql: Array<{ sql: string; params?: unknown[] }> = [];
@@ -134,17 +135,19 @@ describe('Quickstart bootstrap, boot auto-send lock & Apache-2.0 open-source com
 
     expect(connected).toBe(true);
     expect(ended).toBe(true);
-    // The original eight migrations and seven seeds still surround exactly one new migration.
-    expect(executedSql).toHaveLength(16);
-    expect(executedSql.filter((_, i) => i !== 8)).toHaveLength(15);
+    // The original eight migrations and seven seeds now surround two single-use migrations.
+    expect(executedSql).toHaveLength(17);
+    expect(executedSql.filter((_, i) => i !== 9)).toHaveLength(16);
+    expect(executedSql.filter((_, i) => i !== 8 && i !== 9)).toHaveLength(15);
     expect(executedSql[8].sql).toContain('CREATE TABLE bot_inbound_webhooks');
-    expect(executedSql.slice(0, 9).map(q => q.sql)).toEqual(
+    expect(executedSql[9].sql).toContain('CREATE INDEX idx_principals_tenant_legal_corp_email_lower');
+    expect(executedSql.slice(0, 10).map(q => q.sql)).toEqual(
       migrations.map(m => fs.readFileSync(m.fullPath, 'utf8')),
     );
     expect(executedSql[0].sql).toContain('tenants_legal_entities');
     expect(executedSql[7].sql).toContain('calendar_invitations');
 
-    const seedQueries = executedSql.slice(9);
+    const seedQueries = executedSql.slice(10);
     expect(seedQueries).toHaveLength(7);
     for (const q of seedQueries) {
       expect(q.sql).toContain('ON CONFLICT');

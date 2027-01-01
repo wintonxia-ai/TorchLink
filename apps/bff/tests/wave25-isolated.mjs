@@ -12,16 +12,24 @@ import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import pg from 'pg';
-import { profile, observe, samples, marks, receipts, inflight } from './wave25-stages.mjs';
+import { lifecycle, plans, checkouts, changes, shortSave } from './wave25-repair.mjs';
+import { light, startProbe, stopProbe, windowStart, windowEnd, track } from './wave25-backend.mjs';
+import { profile, observe, drain, capturedChecks, samples, marks, receipts, inflight } from './wave25-stages.mjs';
 import { createBffServer } from '../src/server.ts';
 import { PgBffStore } from '../src/store/pg-store.ts';
 import { WebhookStore } from '../src/store/bot-inbound-webhooks.ts';
 import { BotInbound } from '../src/webhooks/bot-inbound.ts';
 import { Deadline, target } from '../src/webhooks/inbound-target.ts';
-import { TorchLinkGatewayClient } from '../../../packages/mcp-server/src/gateway-client.ts';
-import { dispatchToolCall } from '../../../packages/mcp-server/src/tools.ts';
+import { TorchLinkGatewayClient, dispatchToolCall } from '../../../packages/mcp-server/src/index.ts';
 
-const report = (name, data) => console.log(JSON.stringify({ name, ...data }));
+const report = (name,data) => {
+  if (hot && light) {
+    assert(deferred.length < 1024);
+    deferred.push([name,data]);
+    return;
+  }
+  console.log(JSON.stringify({name,...data}));
+};
 const hex = data => createHash('sha256').update(data).digest('hex');
 const hash = data => hex(JSON.stringify(data));
 const random = () => randomBytes(24).toString('hex');
@@ -73,6 +81,57 @@ let records = [ip], dnsQueries = 0, pulls = 0, mode = 204, peerOK = true, proxyH
 const queries={A:0,AAAA:0};
 const dns = createSocket('udp4');
 
+
+// Re-run a bound visibility check on each surviving prepared session after drain.
+// Report counters before replay. Replays cannot recover the duration of an earlier plan.
+async function replayVisibility(pool) {
+  const held = [];
+  try {
+    for (let i=0, n=pool.idleCount; i<n; i++) held.push(await pool.connect());
+    for (const client of held) {
+      const {rows:[stats]}=await client.query(`SELECT generic_plans,custom_plans,
+        current_setting('plan_cache_mode') AS cache,current_setting('jit') AS jit
+        FROM pg_prepared_statements WHERE name='w25-visible'`);
+      if (!stats) continue;
+      const sample = samples.filter(s=>s.wave==='burst' && s.pid===client.processID)
+        .flatMap(s=>s.sql.filter(e=>e.kind==='visibility' && e.rows===1).map(e=>({seq:s.seq,ms:e.end-e.begin})))
+        .sort((a,b)=>b.ms-a.ms)[0];
+      if (!sample) continue;
+      const d = offers.find(o=>marks.get(o)?.wave==='burst' && marks.get(o)?.seq===sample.seq);
+      assert(d && d.times.length);
+      const args = [...d.key,d.threadId,d.messageId,d.times[0],d.fresh].map(x=>pg.escapeLiteral(String(x)));
+      args.push('ARRAY['+d.times.map(v=>pg.escapeLiteral(String(v))).join(',')+']::timestamptz[]');
+      const {rows} = await client.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE "w25-visible" ('+args.join(',')+')');
+      const plan = JSON.parse(JSON.stringify(rows[0]['QUERY PLAN'][0],(_key,value)=>typeof value==='string' ?
+        value.replace(/'(?:''|[^'])*'/g,"'<parameter>'") : value));
+      const {rows:[after]} = await client.query("SELECT generic_plans,custom_plans FROM pg_prepared_statements WHERE name='w25-visible'");
+      report('visibilityReplay',{pid:client.processID,sample,stats,after,plan});
+    }
+  } finally {
+    for (const client of held) client.release();
+  }
+}
+
+const deferred = [], scans = [], overhead = [];
+let hot = false;
+function beginWindow(label) {
+  windowStart(label);
+  hot = true;
+}
+
+function drained(label, pools) {
+  hot = false;
+  windowEnd();
+  drain(label);
+  for (const chunk of scans) if (forbidden.some(s=>String(chunk).includes(s))) leak=true;
+  scans.length=0;
+  for (const [name,data] of deferred) report(name,data);
+  deferred.length=0;
+  report('window',{label,light,anchor,overhead:overhead.splice(0),pools:pools.map(p=>({
+    total:p.totalCount,idle:p.idleCount,waiting:p.waitingCount,
+  }))});
+}
+
 async function init() {
   await master.connect();
   const { rows: [facts] } = await master.query(
@@ -84,18 +143,12 @@ async function init() {
   await master.query(`CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
     NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '${secret}'`);
   granted = true;
-  const files = readdirSync(sqlFiles).filter(f => /^00[1-9]_.*\.sql$/.test(f)).sort();
-  assert.equal(files.length, 9);
-  for (const file of files) {
-    const raw = readFileSync(new URL(file, sqlFiles));
-    if (file === files[8]) {
-      assert.equal(hex(raw), 'aaf1cf4578c3a356a73e86cafdb056cd4263387c843a032fdc67af8518f83f8e');
-      assert.equal(await scalar("SELECT to_regclass('bot_inbound_webhooks')"), null);
-    }
-    await sql(raw.toString());
-  }
+  const files = readdirSync(sqlFiles).filter(f => /^(?:00[1-9]|010)_.*\.sql$/.test(f)).sort();
+  await lifecycle(db, files.map(file => readFileSync(new URL(file, sqlFiles))));
   await sql(`GRANT USAGE ON SCHEMA public TO ${role};
     GRANT SELECT ON tenants_legal_entities, principals, enterprise_profiles TO ${role};
+    GRANT INSERT ON bot_gateway_credentials TO ${role};
+    GRANT SELECT,UPDATE ON bot_binding_tokens,bot_certificates,calendar_delegations TO ${role};
     GRANT SELECT,UPDATE ON bot_identities, bot_gateway_credentials TO ${role};
     GRANT SELECT,INSERT,UPDATE ON auth_sessions,inbound_webhook_events,mail_threads,mail_messages,
       bot_inbound_webhooks,internal_idempotency_keys,synced_inbound_messages TO ${role};
@@ -221,7 +274,10 @@ const originalRun = WebhookStore.prototype.run;
 const originalSend = BotInbound.prototype.send;
 BotInbound.prototype.send = function (op, limit) {
   const id = op.delivery?.provider;
+  const marked = op.delivery && marks.get(op.delivery);
+  if (marked) marked.send=performance.now();
   limit.signal.addEventListener('abort', () => {
+    if (marked) marked.abort=performance.now();
     if (id && snapshots.has(id)) snapshots.get(id).done = now();
   }, {once:true});
   return originalSend.call(this,op,limit);
@@ -265,6 +321,7 @@ async function instance(receiving) {
   };
   const transactions = new WeakMap();
   store.pool.on('connect', client => {
+    track(client,0);
     const query = client.query.bind(client);
     client.query = function (text,...args) {
       if (typeof args.at(-1) === 'function') return query(text,...args);
@@ -276,8 +333,9 @@ async function instance(receiving) {
       return query(text,...args).then(out => {
         if (/INSERT INTO mail_messages/i.test(text)) {
           insertions += out.rowCount;
-          receipts.set(transactions.get(client),{inserted:out.rowCount});
+          receipts.set(transactions.get(client),{inserted:out.rowCount,pid:client.processID});
         }
+        if (text==='COMMIT') store.commitSeen=out.command==='COMMIT';
         if (text === 'COMMIT' && transactions.has(client)) {
           trace.commit = now();
           receipts.get(transactions.get(client)).commit=performance.now();
@@ -319,6 +377,7 @@ async function instance(receiving) {
 
 async function close(instance) {
   await instance.app.close();
+  assert.equal(instance.store.invalidations.size,0);
   await instance.store.close();
   instances.splice(instances.indexOf(instance),1);
 }
@@ -394,8 +453,10 @@ async function exercise(receiving) {
   const serverTime = Number(await scalar('SELECT extract(epoch FROM clock_timestamp()) * 1000'));
   const returnedAt = now();
   report('clock',{ sentAt, serverTime, returnedAt });
+  windowStart('cold');
   const a = await instance(receiving);
   const b = await instance(receiving);
+  windowEnd();
   const sessions = {};
   for (const id of ids) sessions[id] = await a.store.createSession(await a.store.findPrincipalById(id));
   let etag;
@@ -560,7 +621,10 @@ async function exercise(receiving) {
       sent[0].event.event==='mail.inbound' && sent[0].event.botId===bot &&
       sent[0].event.threadId===out.value.threadId && sent[0].event.messageId===expected &&
       sent[0].event.receivedAtIso===out.time;
-    const result={wave,seq,replica:first?.replica,received:out.status,committed,originalId:out.value.messageId===expected,
+    const targetOffer = wave==='same' ? copies[seq-1] : offers.find(o=>o.provider===out.p);
+    const timed = targetOffer && marks.get(targetOffer);
+    const result={wave,seq,send:timed?.send,abort:timed?.abort,first:won?sent[0]?.first:null,
+      recorded:won?snapshots.get(out.p)?.recorded:null,cas:last?.cas??null,replica:first?.replica,received:out.status,committed,originalId:out.value.messageId===expected,
       msg,claim:first?.outcome??null,state:first?.state??null,won,keys,actual:won?sent.length:0,
       groupPosts:sent.length,matches,target:last?.targetStatus??null};
     report('proof',result);
@@ -588,12 +652,16 @@ async function exercise(receiving) {
   }
   const beforeRace = await count();
   const oldPosts = posts.length;
+  const copies=[];
+  beginWindow('same');
   for (let i=0;i<32;i++) {
     const copy=structuredClone(item);
+    copies.push(copy);
     marks.set(copy,{wave:'same',seq:i+1});
     normalOffer.call(i%2 ? main : second,copy);
   }
   await waitFor(()=> !main.active.size && !second.active.size, 'race');
+  drained('same',[...a.pools,...b.pools]);
   const winners=[];
   for(let i=1;i<=32;i++) winners.push(await inspectSample('same',i,captured));
   for(const proof of winners) {
@@ -648,6 +716,7 @@ async function exercise(receiving) {
   // Exercise four active deliveries and up to 32 waiting, all independent provider IDs.
   const initial = posts.length;
   const atStart={...queries};
+  beginWindow('burst');
   const originals = Array.from({length:36},(_,i)=>{
     const p=challenge();
     inflight.set(p,{wave:'burst',seq:i+1});
@@ -655,10 +724,21 @@ async function exercise(receiving) {
   });
   const batch = await Promise.all(originals);
   await waitFor(()=>!main.active.size && !main.pending.size,'burst',6000);
+  drained('burst',a.pools);
   const burst=[];
   for (const [i,out] of batch.entries()) burst.push(await inspectSample('burst',i+1,out));
   const fresh={A:queries.A-atStart.A,AAAA:queries.AAAA-atStart.AAAA};
   report('burst',{requested:batch.length,posts:posts.length-initial,matched:burst.filter(p=>p.matches).length,...fresh});
+  const mutations = samples.filter(s=>s.wave==='burst' && s.txn==='commit').flatMap(s=>
+    s.sql.filter(q=>q.kind==='update').map(q=>({seq:s.seq,phase:s.phase,rows:q.rows,t:s.origin+q.begin})))
+    .sort((a,b)=>a.t-b.t);
+  let latest;
+  for (const entry of mutations) {
+    if (entry.phase==='claim') latest=entry.seq;
+    entry.latest=latest;
+  }
+  report('casOrder',{mutations});
+  await replayVisibility(a.pools[0]);
   assert.deepEqual(fresh,{A:36,AAAA:36});
   assert.equal(new Set(batch.map(out=>out.value.messageId)).size,36);
   assert.equal(new Set(batch.map(out=>delivery(out.p))).size,36);
@@ -667,6 +747,9 @@ async function exercise(receiving) {
     proveOriginal(proof);
     assert(proof.won);
   }
+  assert.equal(mutations.length,72);
+  for (const entry of mutations) assert.equal(entry.rows,Number(entry.seq===entry.latest));
+  assert(a.pools.every(pool=>pool.waitingCount===0 && pool.idleCount===pool.totalCount));
   inflight.clear();
 
   for (const label of ['pool','bot-lock','transaction']) {
@@ -804,6 +887,29 @@ async function exercise(receiving) {
   assert.equal(proof.provider,verifiable.p);
   faulty='';
   const beforeProof=await count();
+  // A missing owner cannot acquire the Bot row. A matching owner is not a grant.
+  for (const timing of ['before-lock','after-lock']) {
+    const copy=structuredClone(proof);
+    const move=()=>sql('UPDATE mail_messages SET outgoing=true WHERE message_id=$1',[copy.messageId]);
+    marks.set(copy,{wave:timing,seq:1,afterLock:timing==='after-lock'?move:undefined});
+    if (timing==='before-lock') await move();
+    try {
+      normalOffer.call(main,copy);
+      await waitFor(()=>!main.active.size,'owner-change');
+      const denied=await inspectSample(timing,1,verifiable);
+      const st=samples.find(s=>s.wave===timing);
+      const early=timing==='before-lock';
+      assert.equal(denied.claim,409);
+      assert.equal(st.txn,'rollback');
+      assert.equal(st.sql.find(e=>e.kind==='bot-lock').rows,early?0:1);
+      if (early) assert.deepEqual(st.sql.map(e=>e.kind),['BEGIN','bot-lock','ROLLBACK']);
+      else assert.equal(st.sql.find(e=>e.kind==='visibility').rows,0);
+      assert.equal(await count(),beforeProof);
+      assert.equal(posts.length,beforeMove);
+    } finally {
+      await sql('UPDATE mail_messages SET outgoing=false WHERE message_id=$1',[copy.messageId]);
+    }
+  }
   const messageCreated=await scalar('SELECT created_at::text FROM mail_messages WHERE message_id=$1',[proof.messageId]);
   const checkBlocked = async () => {
     normalOffer.call(main,structuredClone(proof));
@@ -1051,6 +1157,40 @@ async function exercise(receiving) {
     report('abrupt',{moment,rows,post:delta,keys:delta});
   }
 
+  const sample = async (wave,hook,server=a) => {
+    const task = server===a ? main : second;
+    const prior = task.db.run;
+    let reached = false;
+    if (hook) {
+      task.db.run = async function (op,...args) {
+        if (op.delivery && op.revision && !op.result) {
+          reached = true;
+          return hook(args,()=>prior.call(this,op,...args));
+        }
+        return prior.call(this,op,...args);
+      };
+    }
+    try {
+      const p = challenge();
+      inflight.set(p,{wave,seq:1});
+      const out = await mail(server.app,{p});
+      await waitFor(()=>!task.active.size && !task.pending.size,'sample',4200);
+      assert(out.value.ingested && (!hook || reached));
+      const result = await inspectSample(wave,1,out);
+      assert.equal(result.committed,1);
+      assert(result.originalId && result.msg.release <= result.msg.offer);
+      return out;
+    } finally {
+      task.db.run = prior;
+    }
+  };
+  await plans({sql,pool:a.pools[0],captured:capturedChecks,sample,posts,stages:samples,count});
+
+  await shortSave({main,pool:a.pools[0],adminCall,scalar,posts});
+  await changes({a,b,mail,adminCall,sql,scalar,main,posts,waitFor,resetTest,
+    mode:value=>{mode=value;},challenge,hex,bot,scope,sample,stages:samples,offers,
+    afterRemote:()=>checkouts({a,b,sample,posts,main,second,stages:samples,waitFor})});
+
   const row = await scalar("SELECT row_to_json(w)::text FROM bot_inbound_webhooks w WHERE bot_id=$1",[bot]);
   assert(!row.includes(url.split('/').at(-1)) && !row.includes(responseMarker));
   assert(!row.includes(mounted.toString('hex')));
@@ -1066,10 +1206,19 @@ let leak = false;
 const forbidden = [url, url.split('/').at(-1).split('?')[0], url.split('=').at(-1), responseMarker,
   token,secret,mounted.toString('base64'),mounted.toString('hex'),signer.toString('base64')];
 process.stdout.write = function (chunk, ...args) {
+  if (hot && light) {
+    assert(scans.length<2048 && chunk.length<65536);
+    scans.push(chunk);
+    const cb=args.at(-1);
+    if (typeof cb==='function') cb();
+    return true;
+  }
+  const started = hot && performance.now();
   if (forbidden.some(s => String(chunk).includes(s))) {
     leak = true;
     return true;
   }
+  if (hot && overhead.length<2048) overhead.push([started,performance.now()]);
   if (String(chunk).startsWith('{"name"')) return originalWrite(chunk,...args);
   const cb = args.at(-1);
   if (typeof cb === 'function') cb();
@@ -1077,6 +1226,8 @@ process.stdout.write = function (chunk, ...args) {
 };
 
 async function cleanup() {
+  if (hot) drained('unfinished',[]);
+  const probe = await stopProbe(temp).then(()=>true,()=>false);
   resume();
   for (const obj of [...instances]) await close(obj);
   for (const s of servers) {
@@ -1098,11 +1249,12 @@ async function cleanup() {
     }
   } finally {
     await master.end();
+    assert(probe);
   }
 }
 
 function failed(e) {
-  const line = String(e?.stack).split('\n').find(l=>l.includes('wave25-isolated.mjs:'))?.match(/mjs:(\d+):/)?.[1];
+  const line = String(e?.stack).match(/wave25-(?:isolated|repair)\.mjs:\d+/)?.[0];
   report('failure',{line,code:/^[A-Z0-9_]+$/.test(e?.code)?e.code:'unknown',
     actual:typeof e?.actual === 'number'?e.actual:undefined,
     expected:typeof e?.expected === 'number'?e.expected:undefined});
@@ -1111,6 +1263,7 @@ function failed(e) {
 
 try {
   await init();
+  await startProbe({host:local,port:55432,user:role,password:secret,database},anchor);
   await exercise(await networks());
   assert.equal(leak,false);
 } catch (e) {

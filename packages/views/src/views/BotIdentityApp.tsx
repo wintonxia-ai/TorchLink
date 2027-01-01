@@ -132,7 +132,7 @@ function InboundCard({ bot, api }: {
       if (method === 'POST') setNotice(updated.lastErrorCategory ? '测试失败' : '测试成功');
     } catch (code) {
       if (ctrl.signal.aborted) return;
-      if (code === 412 || code === 403 || code === 401) setState(undefined);
+      if (code === 409 || code === 412 || code === 403 || code === 401) setState(undefined);
       setNotice(problems[Number(code)] ?? '操作失败，请检查后重试');
     } finally {
       if (!ctrl.signal.aborted) setBusy(false);
@@ -159,11 +159,14 @@ function InboundCard({ bot, api }: {
     };
   }, [run, session]);
 
-  const eligible = bot.status === 'active' && bot.mcpGatewayCredential?.status === 'active';
+  const expiry = bot.mcpGatewayCredential?.expiresAt;
+  const expired = expiry !== undefined && !(Date.parse(expiry) > Date.now());
+  const eligible = bot.status === 'active' && bot.mcpGatewayCredential?.status === 'active' && !expired;
   return (
     <section className="rounded-[14px] border border-[var(--border)] bg-[var(--card)] p-4 text-sm space-y-3">
       <div className="flex flex-wrap items-center gap-3" aria-live="polite">
         <strong>收信提醒</strong>
+        {expired && <span>独立凭据可能已过期，请核对</span>}
         {state && <span>{state.masked ?? '未配置'} {state.enabled ? '已启用' : '未启用'}</span>}
         {state?.lastStatus && <span>目标 HTTP {state.lastStatus}</span>}
         <span>{notice} {state?.lastErrorCategory}</span>
@@ -175,7 +178,7 @@ function InboundCard({ bot, api }: {
           className="min-w-0 flex-1 rounded-lg border border-[var(--input)] bg-[var(--card)] px-3 py-2" />
         {(Object.keys(actions) as (keyof typeof actions)[]).map(method => (
           <button key={method} type="button" onClick={() => void run(method, state?.etag)}
-            disabled={!state || busy || (method === 'PUT' && !eligible) || (method === 'POST' && !state.enabled)}
+            disabled={!state || busy || (method === 'PUT' && !eligible) || (method === 'POST' && (!eligible || !state.enabled))}
             className="rounded-lg border border-[var(--input)] px-3 py-2 hover:bg-[var(--muted)] disabled:opacity-50">
             {actions[method]}
           </button>

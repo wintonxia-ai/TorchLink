@@ -136,7 +136,11 @@ export async function createBffServer(
     } : false,
   });
 
+  const unsubscribe = store instanceof PgBffStore && notifications
+    ? store.onBotInvalidated(botId => notifications.cancel(botId))
+    : undefined;
   app.addHook('preClose', async () => {
+    unsubscribe?.();
     await notifications?.close();
   });
   app.addHook('onClose', async () => {

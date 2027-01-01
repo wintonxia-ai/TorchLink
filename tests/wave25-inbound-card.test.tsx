@@ -121,6 +121,42 @@ describe('selected Bot notification card',()=>{
     expect(detached.value).toBe('');
   });
 
+  it('disables delivery for expired credentials and retains stop and clear', async () => {
+    const {view,bots,calls} = await setup();
+    Object.assign(bots[0].mcpGatewayCredential,{expiresAt:new Date(0).toISOString()});
+    render(view());
+    await screen.findByText(/独立凭据可能已过期/);
+    await waitFor(()=>expect(screen.getByText('停用')).toBeEnabled());
+    expect(field()).toBeDisabled();
+    expect(screen.getByText('保存并启用')).toBeDisabled();
+    expect(screen.getByText('测试')).toBeDisabled();
+    fireEvent.click(screen.getByText('停用'));
+    await waitFor(()=>expect(screen.getByText('清除')).toBeEnabled());
+    fireEvent.click(screen.getByText('清除'));
+    await waitFor(()=>expect(screen.getByText('停用')).toBeEnabled());
+    expect(calls.map(c=>c.init.method)).toEqual(['GET','PATCH','DELETE']);
+  });
+
+  it('drops a stale view after a server binding rejection and refreshes explicitly', async () => {
+    const {view,calls,defer} = await setup();
+    render(view());
+    await waitFor(()=>expect(field()).toBeEnabled());
+    fireEvent.change(field(),{target:{value:sentinel}});
+    fireEvent.click(screen.getByText('保存并启用'));
+    await waitFor(()=>expect(screen.getByText('测试')).toBeEnabled());
+    defer(Promise.resolve(new Response(null,{status:409})));
+    fireEvent.click(screen.getByText('测试'));
+    await screen.findByText(/请核对启用状态和独立凭据/);
+    expect(screen.queryByText(/\*{8}/)).toBeNull();
+    expect(field()).toBeDisabled();
+    const refresh = screen.getAllByText('刷新').find(x=>x.closest('section')?.contains(field()));
+    if (!refresh) throw Error('refresh missing');
+    fireEvent.click(refresh);
+    await waitFor(()=>expect(screen.getByText('清除')).toBeEnabled());
+    expect(calls.at(-1)?.init.method).toBe('GET');
+    expect(field().value).toBe('');
+  });
+
   it('never queries from unsupported, cross-origin, assertion or unprivileged sessions',async()=>{
     const {view,session,calls}=await setup();
     for (const who of [

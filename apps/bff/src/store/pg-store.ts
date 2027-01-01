@@ -101,6 +101,22 @@ export class PgBffStore implements BffStore {
   readonly backend = 'postgres' as const;
   private readonly pool: PgPoolLike;
   readonly notificationPool?: () => Pool;
+  private readonly invalidations = new Set<(botId: string) => void>();
+
+  onBotInvalidated(listener: (botId: string) => void) {
+    this.invalidations.add(listener);
+    return () => this.invalidations.delete(listener);
+  }
+
+  private invalidateBot(botId: string) {
+    for (const notify of this.invalidations) {
+      try {
+        Promise.resolve(notify(botId)).catch(() => {});
+      } catch {
+        // A subscriber cannot roll back a committed change or block other listeners.
+      }
+    }
+  }
 
   constructor(connectionStringOrPool: string | PgPoolLike) {
     this.pool =
@@ -761,6 +777,7 @@ export class PgBffStore implements BffStore {
     if (!res.rows[0]) {
       throw new Error('未找到目标作用域内的 Bot');
     }
+    this.invalidateBot(botId);
     return Number(res.rows[0].fencing_epoch);
   }
 
@@ -2168,7 +2185,10 @@ export class PgBffStore implements BffStore {
           effectiveCredential.revokedAt ?? null,
         ],
       );
-      await client.query('COMMIT');
+      const commit = await client.query('COMMIT');
+      if (revokedCount && 'command' in commit && commit.command === 'COMMIT') {
+        this.invalidateBot(effectiveCredential.botId);
+      }
       return { ok: true, credential: effectiveCredential, revokedCount };
     } catch (err) {
       await client.query('ROLLBACK');
@@ -2219,6 +2239,7 @@ export class PgBffStore implements BffStore {
           AND revoked_at IS NULL`,
       [botId, scope.tenantId, scope.legalEntityId, scope.projectId, revokedAtIso],
     );
+    if (res.rowCount) this.invalidateBot(botId);
     return Number(res.rowCount ?? 0);
   }
 
@@ -2489,7 +2510,8 @@ export class PgBffStore implements BffStore {
         [scope.tenantId, scope.legalEntityId, scope.projectId, botId],
       );
 
-      await client.query('COMMIT');
+      const commit = await client.query('COMMIT');
+      if ('command' in commit && commit.command === 'COMMIT') this.invalidateBot(botId);
       const mapped = mapBotRow(botRes.rows[0]);
       mapped.record.status = 'revoking';
       mapped.record.revokedAt = mapped.record.revokedAt ?? revokedAtIso;

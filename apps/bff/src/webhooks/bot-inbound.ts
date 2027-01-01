@@ -90,14 +90,14 @@ export class BotInbound {
     });
   }
 
-  private cancel(botId?: string) {
+  cancel(botId?: string) {
     for (const [item, { timer }] of this.pending) {
       if (botId && item.key[3] !== botId) continue;
       clearTimeout(timer);
       this.pending.delete(item);
     }
-    for (const [limit, bot] of this.active) if (!botId || botId === bot) limit.cancel();
-    if (!botId || this.control?.botId === botId) this.control?.limit.cancel();
+    for (const [limit, bot] of this.active) if (!botId || botId === bot) limit.invalidate();
+    if (!botId || this.control?.botId === botId) this.control?.limit.invalidate();
   }
 
   close() {
@@ -116,7 +116,7 @@ export class BotInbound {
       if (this.closed || (exclusive && !this.ready())) throw 503;
       if (op.method === 'POST') return await this.send(op, limit);
       if (url !== undefined) {
-        await this.db.run(op, this.ready(), limit.signal);
+        await this.db.run(op, this.ready(), limit.signal, limit.end);
         try {
           await target(url, limit, undefined, undefined, this.resolvers);
           op.save = { url, secret: await readKey(limit.signal) };
@@ -125,7 +125,7 @@ export class BotInbound {
         }
       }
       limit.check();
-      const state = await this.db.run(op, this.ready(), limit.signal);
+      const state = await this.db.run(op, this.ready(), limit.signal, limit.end);
       if (op.method !== 'GET') this.cancel(op.key[3]);
       return state;
     } finally {
@@ -138,7 +138,7 @@ export class BotInbound {
     const { key, delivery } = op;
     const botId = key[3];
     op.attempt = randomUUID();
-    const state = await this.db.run(op, this.ready(), limit.signal);
+    const state = await this.db.run(op, this.ready(), limit.signal, limit.end);
     op.revision = state.revision;
     op.fingerprint = hash([...state.binding, state.box]);
     const event = delivery ? 'mail.inbound' : 'mail.webhook_test';
@@ -159,7 +159,7 @@ export class BotInbound {
         const currentKey = await readKey(limit.signal);
         if (open(state.box, currentKey, state.binding) !== url) throw 'key';
         limit.check();
-        await this.db.run(op, this.ready(), limit.signal);
+        await this.db.run(op, this.ready(), limit.signal, limit.end);
       }, this.resolvers);
       limit.check();
       if (!status) throw 'network';
@@ -174,6 +174,6 @@ export class BotInbound {
       limit.cancel();
     }
     if (this.closed) throw 503;
-    return this.db.run(op, this.ready(), new AbortController().signal);
+    return this.db.run(op, this.ready(), limit.result.signal);
   }
 }
