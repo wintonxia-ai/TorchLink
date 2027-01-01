@@ -4,10 +4,12 @@ import { syncBuiltinESMExports } from "node:module";
 import { Server } from "node:net";
 import tls from "node:tls";
 import pg from "pg";
+import { intercept, mockEvidence } from "./injections.mjs";
 
 const event = (name) => process.send({ event: name });
 let mode = process.env.OGW_TEST_MODE;
 let resume;
+let wClient;
 process.on("message", (m) => {
   mode = m.mode;
   if (mode === "continue") resume?.();
@@ -36,6 +38,7 @@ tls.connect = (...args) => {
 const request = https.request;
 https.request = (...args) => {
   event("jmap");
+  if (mode === "proofIdentity" || mode === "proofEnvelope") return mockEvidence(mode, args[2], event);
   return request(...args);
 };
 syncBuiltinESMExports();
@@ -46,6 +49,7 @@ function monitor(socket) {
     if (Buffer.isBuffer(chunk) && chunk.subarray(0, 5).toString() === "POST ") {
       event("jmap");
       event("batch");
+      if (intercept(mode, socket, wClient, args[0], event)) return true;
       if (mode === "dropReceipt") {
         const emit = this.emit;
         this.emit = function (name, ...args) {
@@ -64,6 +68,8 @@ const claiming = new WeakSet();
 const query = pg.Client.prototype.query;
 pg.Client.prototype.query = function (sql, ...args) {
   if (typeof sql !== "string") return query.call(this, sql, ...args);
+  if (mode === "holdWrite" && this.user === "tl_ogw_writer" && sql.includes("from tl_ogw.outbound_actions"))
+    wClient = this;
   if (this.user === "tl_ogw_reader") {
     if (sql === "BEGIN READ ONLY") event("readOnly");
     else if (sql.includes("from tl_ogw.outbound_actions")) event("readerSelect");

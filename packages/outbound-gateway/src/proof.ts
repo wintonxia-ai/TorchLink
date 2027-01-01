@@ -97,19 +97,21 @@ export async function prove(box: Principal["box"], a: Action, maxGet: number, re
   function observe(row: Dict, thread: string, email: string, restricted: boolean) {
     const { id, emailId, identityId, threadId, envelope } = row;
     check(nonempty(id) && nonempty(emailId) && nonempty(identityId) && nonempty(threadId));
-    consistent(threadId === thread && (!restricted || identityId === box.identityId));
+    consistent(threadId === thread);
     if (!restricted && emailId === email) {
       hits.add(id);
       consistent(hits.size === 1);
     }
+    if (restricted || emailId === email) consistent(identityId === box.identityId);
     object(envelope);
+    // A known contradiction survives any later truncation. A match still requires both complete scans.
+    const from = address(envelope.mailFrom);
+    if (emailId === email) consistent(from === box.sender_address);
     check(Array.isArray(envelope.rcptTo));
-    const entry = {
-      email: emailId,
-      identity: identityId,
-      from: address(envelope.mailFrom),
-      to: envelope.rcptTo.map(address),
-    };
+    if (emailId === email) consistent(envelope.rcptTo.length === 1);
+    const to = envelope.rcptTo.map(address);
+    if (emailId === email) consistent(to[0] === a.recipient);
+    const entry = { email: emailId, identity: identityId, from, to };
     // The final decision is made against the complete B set, never the first A match.
     const prior = all.get(id);
     consistent(!prior || JSON.stringify(prior) === JSON.stringify(entry));
@@ -152,11 +154,7 @@ export async function prove(box: Principal["box"], a: Action, maxGet: number, re
     const primary = await scan(thread, email, true);
     const full = await scan(thread, email, false);
     const [submission] = hits;
-    if (submission) {
-      const entry = all.get(submission);
-      consistent(entry && entry.identity === box.identityId && entry.from === box.sender_address);
-      consistent(entry.to.length === 1 && entry.to[0] === a.recipient);
-    }
+
     const last = await locate();
     stable(first, last.first);
     consistent(thread === last.thread);

@@ -73,16 +73,21 @@ async function transmit(db: Pool, p: Principal, a: Action, wire: Channel, cancel
           return row;
         if (await revoked(c, p)) return (await reject(c, p, row, "REVOKED")).action;
         if (blocked(p) && performance.now() < end - 100) return null;
-        check(connected(c), "UNAVAILABLE");
-        if (blocked(p) || row.expired || cancelled() || !current(p) || !wire.ready() || performance.now() >= end) {
-          return (await reject(c, p, row, "GUARD_FAILED")).action;
-        }
-        // No yield between the final local guard and B. G spans the write callback.
+        // Synchronously stop any cancellable I/O if the lock connection fails during the first write.
+        c.once("error", wire.abort);
         try {
+          check(connected(c), "UNAVAILABLE");
+          if (blocked(p) || row.expired || cancelled() || !current(p) || !wire.ready() || performance.now() >= end) {
+            return (await reject(c, p, row, "GUARD_FAILED")).action;
+          }
+          // No yield between the final local guard and B. G spans the write callback.
           await wire.write();
+          check(connected(c), "UNAVAILABLE");
         } catch (e) {
           wire.abort();
           throw e;
+        } finally {
+          c.off("error", wire.abort);
         }
         return undefined;
       });
@@ -93,7 +98,14 @@ async function transmit(db: Pool, p: Principal, a: Action, wire: Channel, cancel
       if (decision) return decision;
       const payload = await wire.reply;
       check(performance.now() < end);
-      return settle(db, p, a, receipt(payload, p.box));
+      let proof: ReturnType<typeof receipt>;
+      try {
+        proof = receipt(payload, p.box, a.rfc_message_id);
+      } catch (e) {
+        console.error("RECEIPT_UNCONFIRMED");
+        throw e;
+      }
+      return settle(db, p, a, proof);
     }
   } catch {
     wire.abort();

@@ -4,6 +4,7 @@ import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto"
 import { readFileSync, writeFileSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { setTimeout as pause } from "node:timers/promises";
 
 const host = "127.0.0.1";
@@ -218,8 +219,9 @@ export async function launch(env, port, name, mode, run) {
   child.stdout.on("data", (b) => {
     if (b.toString().includes("READY")) events.push("ready");
   });
-  child.stderr.on("data", (b) => {
-    if (b.toString().includes("START_FAILED")) events.push("failed");
+  createInterface({ input: child.stderr }).on("line", (line) => {
+    if (line.includes("START_FAILED")) events.push("failed");
+    if (["PROOF_CONFLICT", "RECEIPT_UNCONFIRMED", "REVOCATION_UNRESOLVED"].includes(line)) events.push(line);
   });
   let accepted = false;
   const polling = setInterval(() => {

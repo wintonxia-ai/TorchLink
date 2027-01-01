@@ -106,7 +106,32 @@ const edit = (method, occurrence, update) => (result, name, _args, index) => {
 };
 const sq = "EmailSubmission/query";
 const sg = "EmailSubmission/get";
+function lateFailure(row, primary) {
+  return {
+    full: [row, sibling],
+    primary,
+    cap: 1,
+    mutate: (_r, method, args) => {
+      if (method === sq && args.position > 0) throw Error("later page unavailable");
+    },
+  };
+}
 const cases = [
+  ["P1-03 identity before later page error", "CONFLICT", lateFailure(submission("x", "E", "II"), [])],
+  [
+    "P1-03 envelope before later page error",
+    "CONFLICT",
+    lateFailure({ ...first, envelope: { ...first.envelope, rcptTo: [addr(box.sender_address)] } }, []),
+  ],
+  [
+    "P1-03 A envelope conflict before truncation",
+    "CONFLICT",
+    lateFailure({ ...first, envelope: { ...first.envelope, mailFrom: addr(box.recipient) } }, [
+      { ...first, envelope: { ...first.envelope, mailFrom: addr(box.recipient) } },
+      submission("oth", "more"),
+    ]),
+  ],
+  ["P1-03 valid first hit alone never proves success", "LOOKUP_FAILED", lateFailure(first, [first])],
   ["A unique but duplicate across identities in B", "CONFLICT", { full: [first, submission("x", "E", "II")] }],
   ["A empty, other identity submitted E", "CONFLICT", { full: [submission("x", "E", "II")] }],
   ["two matching submissions", "CONFLICT", { full: [first, submission("x")] }],

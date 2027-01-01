@@ -59,7 +59,7 @@ test("ambiguous reference rejected, unavailable retryable only on lookup", () =>
 test("both created labels, account, call tags and no contradiction", () => {
   const c0 = ["Email/set", { accountId: "a", created: { d: { id: "e" } } }, "c0"];
   const c1 = ["EmailSubmission/set", { accountId: "a", created: { s: { id: "s" } } }, "c1"];
-  assert.deepEqual(receipt({ methodResponses: [c0, c1] }, box), { email: "e", submission: "s" });
+  assert.deepEqual(receipt({ methodResponses: [c0, c1] }, box, "bare@tl.invalid"), { email: "e", submission: "s" });
   for (const rs of [
     [c0],
     [c1],
@@ -67,5 +67,50 @@ test("both created labels, account, call tags and no contradiction", () => {
     [c0, [c1[0], { ...c1[1], accountId: "x" }, "c1"]],
     [c0, [c1[0], { ...c1[1], notCreated: { s: {} } }, "c1"]],
   ])
-    assert.throws(() => receipt({ methodResponses: rs }, box));
+    assert.throws(() => receipt({ methodResponses: rs }, box, "bare@tl.invalid"));
+});
+
+test("P1-02 explicit bindings and malformed or contradictory echoes", () => {
+  const mailFrom = { email: box.sender_address };
+  const to = { email: box.recipient };
+  const envelope = { mailFrom, rcptTo: [to] };
+  const bare = "bare@tl.invalid";
+  const verify = (d, s) =>
+    receipt(
+      {
+        methodResponses: [
+          ["Email/set", { accountId: "a", created: { d: { id: "e", ...d } } }, "c0"],
+          ["EmailSubmission/set", { accountId: "a", created: { s: { id: "s", ...s } } }, "c1"],
+        ],
+      },
+      box,
+      bare,
+    );
+  assert.deepEqual(verify({ messageId: [bare], from: [mailFrom], to: [to] }, { envelope }), {
+    email: "e",
+    submission: "s",
+  });
+  for (const d of [
+    { messageId: ["other@tl.invalid"] },
+    { messageId: null },
+    { messageId: bare },
+    { messageId: [bare, bare] },
+    { from: [to] },
+    { to: [mailFrom] },
+    { from: [] },
+    { to: [to, to] },
+    { from: null },
+    { to: [{}] },
+  ])
+    assert.throws(() => verify(d, {}));
+  for (const value of [
+    null,
+    {},
+    { mailFrom: to, rcptTo: [to] },
+    { mailFrom, rcptTo: [mailFrom] },
+    { mailFrom, rcptTo: [] },
+    { mailFrom, rcptTo: to },
+    { mailFrom, rcptTo: [to, to] },
+  ])
+    assert.throws(() => verify({}, { envelope: value }));
 });

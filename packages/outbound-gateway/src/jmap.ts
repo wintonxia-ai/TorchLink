@@ -130,7 +130,15 @@ export function batch(box: Box, input: Intent, bareId: string, drafts: string, s
   );
 }
 
-export function receipt(data: unknown, box: Box) {
+export function receipt(data: unknown, box: Box, bareId: string) {
+  function single(value: unknown) {
+    check(Array.isArray(value) && value.length === 1);
+    return value[0] as unknown;
+  }
+  function match(value: unknown, expected: string) {
+    object(value);
+    check(value.email === expected);
+  }
   function created(method: string, tag: string, label: string) {
     const r = response(data, box, method, tag);
     if (r.notCreated != null) object(r.notCreated, "");
@@ -153,6 +161,16 @@ export function receipt(data: unknown, box: Box) {
   const sub = created("EmailSubmission/set", "c1", "s");
   check(sub.row.emailId === undefined || sub.row.emailId === email.id);
   check(sub.row.identityId === undefined || sub.row.identityId === box.identityId);
+  const { messageId, from, to } = email.row;
+  if (messageId !== undefined) check(single(messageId) === bareId);
+  if (from !== undefined) match(single(from), box.sender_address);
+  if (to !== undefined) match(single(to), box.recipient);
+  const { envelope } = sub.row;
+  if (envelope !== undefined) {
+    object(envelope);
+    match(envelope.mailFrom, box.sender_address);
+    match(single(envelope.rcptTo), box.recipient);
+  }
   return { email: email.id, submission: sub.id };
 }
 
