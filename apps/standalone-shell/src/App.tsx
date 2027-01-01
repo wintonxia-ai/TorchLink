@@ -454,9 +454,11 @@ export function StandaloneShellApp({
         <header className="min-h-[52px] md:h-[52px] shrink-0 flex flex-wrap md:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-1.5 bg-[var(--dialog)] border-b border-[var(--border)]">
           <div className="flex items-center gap-2.5 shrink-0">
             <img
-              src="/torchlink-logo.png"
+              src="/torchling-icon-3d-512.png"
               alt="TorchLink 炬联"
-              className="h-8 w-8 rounded-[9px] object-contain shadow-sm shrink-0"
+              data-testid="workspace-brand-logo"
+              draggable={false}
+              className="h-8 w-8 object-contain select-none shrink-0"
             />
             <div className="text-[15px] font-bold text-[var(--foreground)] leading-tight whitespace-nowrap">
               TorchLink 炬联

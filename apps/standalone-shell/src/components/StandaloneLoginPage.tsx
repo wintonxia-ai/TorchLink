@@ -75,6 +75,8 @@ export function isSafeTorchLinkGitHubUrl(raw?: string): boolean {
   return resolveTorchlinkPublicGithubUrl(raw) !== null;
 }
 
+export const TORCHLINK_BRAND_LOGO_URL = '/torchling-icon-3d-512.png';
+
 function TorchLinkBrandMark({
   size,
   isDark,
@@ -86,62 +88,20 @@ function TorchLinkBrandMark({
 }) {
   const isLarge = size === 'lg';
   return (
-    <span
-      className={`relative inline-flex shrink-0 items-center justify-center ${
-        isLarge
-          ? 'h-[56px] w-[56px] rounded-[16px] p-1.5'
-          : 'h-[40px] w-[40px] rounded-[12px] p-1'
+    <img
+      src={TORCHLINK_BRAND_LOGO_URL}
+      alt={decorative ? '' : 'TorchLink 炬联'}
+      aria-hidden={decorative ? 'true' : undefined}
+      data-testid={decorative ? 'card-brand-logo' : 'hero-brand-logo'}
+      draggable={false}
+      className={`shrink-0 select-none object-contain ${
+        isLarge ? 'h-[56px] w-[56px]' : 'h-[48px] w-[48px]'
       } ${
         isDark
-          ? 'bg-[#20242E]/90 ring-1 ring-white/[0.12] shadow-[0_10px_26px_rgba(0,0,0,0.45)]'
-          : 'bg-white/95 ring-1 ring-[#17191C]/[0.08] shadow-[0_8px_20px_rgba(217,91,22,0.16)]'
+          ? 'drop-shadow-[0_8px_18px_rgba(0,0,0,0.45)]'
+          : 'drop-shadow-[0_6px_14px_rgba(217,91,22,0.18)]'
       }`}
-    >
-      <img
-        src="/torchlink-logo.png"
-        alt={decorative ? '' : 'TorchLink 炬联'}
-        aria-hidden={decorative ? 'true' : undefined}
-        className="h-full w-full object-contain"
-      />
-      <span
-        aria-hidden="true"
-        data-testid={decorative ? 'card-brand-envelope-badge' : 'hero-brand-envelope-badge'}
-        className={`absolute -bottom-1 -right-1 inline-flex items-center justify-center ring-2 ${
-          isLarge
-            ? 'h-[20px] w-[20px] rounded-[6px]'
-            : 'h-[16px] w-[16px] rounded-[5px]'
-        } ${
-          isDark
-            ? 'bg-[#EA7317] text-white ring-[#181B22]'
-            : 'bg-[#D95B16] text-white ring-white'
-        }`}
-      >
-        <svg
-          viewBox="0 0 16 16"
-          fill="none"
-          aria-hidden="true"
-          focusable="false"
-          className={isLarge ? 'h-[12px] w-[12px]' : 'h-[10px] w-[10px]'}
-        >
-          <rect
-            x="1.75"
-            y="3.25"
-            width="12.5"
-            height="9.5"
-            rx="1.75"
-            stroke="currentColor"
-            strokeWidth="1.5"
-          />
-          <path
-            d="M2.5 4.5L8 8.75L13.5 4.5"
-            stroke="currentColor"
-            strokeWidth="1.5"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
-      </span>
-    </span>
+    />
   );
 }
 

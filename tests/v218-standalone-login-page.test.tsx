@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -179,14 +181,26 @@ describe('TorchLink V2.19：独立版登录页像素级视觉统一改版（对�
     expect(window.localStorage.getItem(UI_APPEARANCE_STORAGE_KEY)).toBe('light');
   });
 
-  it('严格渲染 V2.19 左侧 3 条紧凑简短介绍、火焰+信封微标、移除冗余旧胶囊，且底部居中悬浮 Dock 严格仅 4 颗按钮', async () => {
+  it('严格渲染新版 3D 透明小火苗（无白底框无橙色信封微标）、左侧 3 条紧凑简短介绍、移除冗余旧胶囊，且底部居中悬浮 Dock 严格仅 4 颗按钮', async () => {
     const adapter = createUnauthenticatedHttpAdapter();
     const { container } = render(<StandaloneShellApp adapter={adapter} />);
 
-    // 品牌标识（含火焰 + 20×20 信封微标）、主标、主口号与副标
+    // 品牌标识（新版 3D 透明小火苗，无白底圆角框，无旧版橙色信封微标）、主标、主口号与副标
     expect(await screen.findByRole('heading', { level: 1, name: 'TorchLink 炬联' })).toBeInTheDocument();
-    expect(screen.getByTestId('hero-brand-envelope-badge')).toBeInTheDocument();
-    expect(screen.getByTestId('card-brand-envelope-badge')).toBeInTheDocument();
+    const heroLogo = screen.getByTestId('hero-brand-logo') as HTMLImageElement;
+    const cardLogo = screen.getByTestId('card-brand-logo') as HTMLImageElement;
+    expect(heroLogo.tagName).toBe('IMG');
+    expect(heroLogo.getAttribute('src')).toBe('/torchling-icon-3d-512.png');
+    expect(heroLogo.getAttribute('alt')).toBe('TorchLink 炬联');
+    expect(heroLogo.className).not.toMatch(/\b(bg-white|bg-\[#|ring-|border-|rounded-)/);
+
+    expect(cardLogo.tagName).toBe('IMG');
+    expect(cardLogo.getAttribute('src')).toBe('/torchling-icon-3d-512.png');
+    expect(cardLogo).toHaveAttribute('aria-hidden', 'true');
+    expect(cardLogo.className).not.toMatch(/\b(bg-white|bg-\[#|ring-|border-|rounded-)/);
+
+    expect(screen.queryByTestId('hero-brand-envelope-badge')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('card-brand-envelope-badge')).not.toBeInTheDocument();
     expect(screen.getByText('人机同域的开源企业邮件与身份平台')).toBeInTheDocument();
     expect(screen.getByText('与炬灵原生协同 · 支持企业内网独立私有化部署')).toBeInTheDocument();
 
@@ -366,5 +380,17 @@ describe('TorchLink V2.19：独立版登录页像素级视觉统一改版（对�
       ).not.toBeInTheDocument();
     });
     expect(await screen.findByRole('button', { name: '当前账号菜单' })).toBeInTheDocument();
+  });
+
+  it('index.html 接入全套新版 3D 小火苗 Favicon 与 Apple Touch Icon，且清理旧版 favicon.png / torchlink-logo.png 引用', () => {
+    const indexHtml = fs.readFileSync(
+      path.resolve(process.cwd(), 'apps/standalone-shell/index.html'),
+      'utf8',
+    );
+    expect(indexHtml).toContain('href="/favicon.ico?v=20270101"');
+    expect(indexHtml).toContain('href="/favicon-64.png?v=20270101"');
+    expect(indexHtml).toContain('href="/apple-touch-icon.png?v=20270101"');
+    expect(indexHtml).not.toContain('/favicon.png');
+    expect(indexHtml).not.toContain('/torchlink-logo.png');
   });
 });

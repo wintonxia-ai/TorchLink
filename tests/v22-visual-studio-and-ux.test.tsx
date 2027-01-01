@@ -10,9 +10,12 @@ describe('TorchLink V2.2 前端完整升级闭环测试（视觉工作室 · 真
     const adapter = new MockDataAdapter('normal_daily');
     render(<StandaloneShellApp adapter={adapter} initialApp="mail" />);
 
-    // 1. Flame Logo image & renamed nav "我的 Bot" (redundant header subtitle removed in V2.4)
+    // 1. New 3D transparent flame Logo image (no white/rounded box frame) & renamed nav "我的 Bot"
     const logoImg = (await screen.findByAltText('TorchLink 炬联')) as HTMLImageElement;
-    expect(logoImg.getAttribute('src')).toBe('/torchlink-logo.png');
+    expect(logoImg.getAttribute('src')).toBe('/torchling-icon-3d-512.png');
+    expect(logoImg.className).not.toContain('rounded-');
+    expect(logoImg.className).not.toContain('shadow-sm');
+    expect(logoImg.className).not.toContain('bg-white');
     expect(screen.queryByText('邮件 · 日历 · 联系人 · 我的 Bot')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '我的 Bot' })).toBeInTheDocument();
 
