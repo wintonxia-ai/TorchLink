@@ -52,8 +52,13 @@ function stable(first: Page, last: Page) {
   );
 }
 
-export async function prove(box: Principal["box"], a: Action, maxGet: number, read: Read) {
-  const end = performance.now() + 5000;
+export async function prove(
+  box: Principal["box"],
+  a: Action,
+  maxGet: number,
+  read: Read,
+  end = performance.now() + 5000,
+) {
   let snapshot: string | undefined;
   let incomplete = false;
   const hits = new Set<string>();

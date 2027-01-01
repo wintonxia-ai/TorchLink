@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { Pool, type QueryResult } from 'pg';
 import {
   isPrivateFreeBusyBlock,
@@ -935,13 +936,18 @@ export class PgBffStore implements BffStore {
     );
     const row = res.rows[0];
     if (!row) return null;
+    const draft = mapDraftRow(row);
+    const metadata = JSON.parse(JSON.stringify(serializeDraftOverridesAndMeta(draft)));
+    const intact = isDeepStrictEqual(row.per_vendor_overrides_json ?? null, metadata);
     return {
-      draft: mapDraftRow(row),
+      draft,
       principalId: row.principal_id ? String(row.principal_id) : undefined,
       consumeFrozen: async () => {
         const version = row.draft_version;
         row.draft_version = null;
         if (!version || !row.principal_id || row.thread_id || row.attachments_json?.length) return false;
+        if (!intact || (row.attachments_json !== undefined && !Array.isArray(row.attachments_json))) return false;
+        if (draft.perVendorOverrides || draft.quotedText || draft.highRiskStatus === 'blocked_for_review') return false;
         if (!row.tenant_id || !row.legal_entity_id || !row.project_id || !draftId) return false;
         if (row.sender_mode === 'bot' ? !row.bot_id : row.bot_id !== null) return false;
         const c = await this.pool.connect().catch(() => null);
@@ -1916,6 +1922,7 @@ export class PgBffStore implements BffStore {
             AND tenant_id = $2
             AND legal_entity_id = $3
             AND project_id = $4
+            AND ($12::bigint IS NULL OR (fencing_epoch=$12 AND lower(mailbox_address)=lower($13)))
             AND lifecycle_state = 'pending_approval'
           RETURNING bot_id`,
         [
@@ -1930,6 +1937,8 @@ export class PgBffStore implements BffStore {
           r.businessCard ? JSON.stringify(r.businessCard) : null,
           r.torchlingBinding ? JSON.stringify(r.torchlingBinding) : null,
           JSON.stringify(r.changes),
+          input.outbound ? input.bot.fencingEpoch : null,
+          r.mailbox,
         ],
       );
       if (Number(upd.rowCount ?? 0) !== 1) {
@@ -1941,6 +1950,14 @@ export class PgBffStore implements BffStore {
         };
       }
 
+      if (input.outbound) {
+        const { tenantId, legalEntityId, projectId } = input.scope;
+        await client.query(
+          `INSERT INTO internal_idempotency_keys
+    (tenant_id,legal_entity_id,project_id,idempotency_key,route_key,request_hash,status_code,response_json)
+  VALUES ($1,$2,$3,$4,'ogw/bind',$5,0,'{}')`,
+          [tenantId, legalEntityId, projectId, input.outbound.idempotencyKey, input.outbound.requestHash]);
+      }
       const tok = input.bindingToken;
       await client.query(
         `INSERT INTO bot_binding_tokens (
@@ -1962,7 +1979,11 @@ export class PgBffStore implements BffStore {
         ],
       );
 
-      await client.query('COMMIT');
+      const committed = await client.query('COMMIT').catch(error => {
+        if (input.outbound) throw Error('APPROVAL_UNCONFIRMED');
+        throw error;
+      });
+      if (input.outbound && (!('command' in committed) || committed.command !== 'COMMIT')) throw Error('APPROVAL_UNCONFIRMED');
       return { ok: true, bot: structuredClone(input.bot) };
     } catch (err) {
       await client.query('ROLLBACK');
@@ -3284,6 +3305,40 @@ export class PgBffStore implements BffStore {
 
   /* ---- V2.5: Organization Lifecycle Outbox Idempotency Keys (triple-isolated) ---- */
 
+  async outboundSlots(scope: IsolationScope, keys: string[]) {
+    const res = await this.pool.query(
+      `WITH direct AS (SELECT * FROM internal_idempotency_keys
+  WHERE tenant_id=$1 AND legal_entity_id=$2 AND project_id=$3 AND idempotency_key=ANY($4::text[]))
+ SELECT * FROM direct UNION ALL SELECT * FROM internal_idempotency_keys
+  WHERE tenant_id=$1 AND legal_entity_id=$2 AND project_id=$3 AND idempotency_key LIKE 'ogw:%'
+    AND idempotency_key<>ALL($4::text[]) AND (response_json->>'root' IN (SELECT response_json->>'root' FROM direct)
+    OR 'ogw:' || (response_json->>'root') = ANY($4::text[]))`,
+      [scope.tenantId, scope.legalEntityId, scope.projectId, keys]);
+    return res.rows.map(mapInternalIdempotencyRow);
+  }
+
+  async reserveOutbound(scope: IsolationScope, keys: string[], digest: string, plan: { nonce: string }) {
+    const c = await this.pool.connect();
+    try {
+      await c.query('BEGIN');
+      const inserted = await c.query(
+        `INSERT INTO internal_idempotency_keys
+   (tenant_id,legal_entity_id,project_id,idempotency_key,route_key,request_hash,status_code,response_json)
+ SELECT $1,$2,$3,k,'ogw/v2',$5,202,$6::jsonb
+ FROM unnest($4::text[]) WITH ORDINALITY AS slots(k,pos) ORDER BY pos
+ ON CONFLICT DO NOTHING RETURNING response_json->>'nonce' AS nonce`,
+        [scope.tenantId, scope.legalEntityId, scope.projectId, keys, digest, JSON.stringify(plan)]);
+      const won = inserted.rowCount === keys.length && inserted.rows.length === keys.length &&
+        inserted.rows.every(r => r.nonce === plan.nonce);
+      const result = await c.query(won ? 'COMMIT' : 'ROLLBACK');
+      if (won && (!('command' in result) || result.command !== 'COMMIT')) throw Error('UNCONFIRMED');
+      return won;
+    } catch (error) {
+      await c.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally { c.release(); }
+  }
+
   async getInternalIdempotencyKey(
     scope: IsolationScope,
     idempotencyKey: string,
@@ -3681,7 +3736,7 @@ export class PgBffStore implements BffStore {
       }
 
       for (const att of params.attendees) {
-        await client.query(
+        const saved = await client.query(
           `UPDATE calendar_invitation_attendees
               SET delivery_status = $6,
                   delivery_error = $7,
@@ -3703,6 +3758,7 @@ export class PgBffStore implements BffStore {
             att.rfcMessageId ?? null,
           ],
         );
+        if (saved.rowCount !== 1) throw Error('DELIVERY_UNCONFIRMED');
       }
 
       const attRes = await client.query(

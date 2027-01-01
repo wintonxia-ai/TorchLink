@@ -373,3 +373,52 @@ test("ordered scans take two SID reads only and no cross-identity acceptance", a
     }
   }
 });
+
+test("unreadable slot enters unresolved CAS once, a CAS loser reads the winner without an event", async () => {
+  const { reconcile } = await import("../dist/reconcile.js");
+  for (const lose of [false, true]) {
+    let loads = 0,
+      updates = 0,
+      reads = 0;
+    const events = [];
+    const old = { ...fresh(), state: "reconcile_pending" };
+    const client = {
+      on() {},
+      off() {},
+      release() {},
+      async query(sql, args) {
+        if (sql.startsWith("select ")) {
+          reads++;
+          return { rows: [reads === 1 ? old : { ...fresh(), state_version: "3" }] };
+        }
+        if (sql.startsWith("update ")) {
+          updates++;
+          assert.deepEqual(args.slice(4, 10), [
+            old.effect_key,
+            old.action_id,
+            old.state,
+            "2",
+            old.state,
+            "LOOKUP_FAILED",
+          ]);
+          return { rows: lose ? [] : [{ ...old, state_version: "3", error_code: "LOOKUP_FAILED" }] };
+        }
+        if (sql.startsWith("insert ")) events.push(args);
+        return { command: sql };
+      },
+    };
+    const user = {
+      ...p,
+      box: { ...p.box, auth: "" },
+      slot() {
+        loads++;
+        throw Error("unreadable");
+      },
+    };
+    const result = await reconcile({}, { connect: async () => client }, user, old.effect_key);
+    assert.deepEqual([loads, updates, reads], [1, 1, lose ? 2 : 1]);
+    assert.deepEqual(events, lose ? [] : [["subject", "unresolved", old.action_id, "3", "LOOKUP_FAILED"]]);
+    assert.equal(result.status, lose ? 200 : 202);
+    assert.equal(result.body.state_version, "3");
+  }
+});

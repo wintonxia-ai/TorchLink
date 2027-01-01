@@ -1087,7 +1087,11 @@ export function registerCalendarRoutes(app: FastifyInstance, deps: CalendarRoute
     const bots = delegated ? (await store.listBots(auth.scope)).filter(b => b.record.mailbox.toLowerCase() === from && b.record.status === 'active') : [];
     if (delegated && bots.length !== 1 && enforced(store)) return reply.code(403).send({ code: 'FORBIDDEN' });
     const batch = await openBatch({ store, scope: auth.scope, user: auth.principal, session: request.cookies.tl_session, bot: bots[0] },
-      from, 'calendar', req, { legacy: parsedIdem.key, calendar: true }, reply);
+      from, 'calendar', req, {
+        legacy: parsedIdem.key, calendar: {
+          uid: req.icalUid, sequence: req.sequence, method: req.method, digest: req.previewDigest
+        }
+    }, reply);
     if (reply.sent) return;
     const idemSlot = await acquireIdempotencySlot({
       store,
@@ -1275,7 +1279,7 @@ export function registerCalendarRoutes(app: FastifyInstance, deps: CalendarRoute
       }
 
       // 6. Per-attendee isolated iMIP MIME delivery (shared V2.16 core)
-      const { finalStatus, sentCount, identityNotFoundCount, deliveryUpdates, counts } =
+      const { finalStatus, sentCount, identityNotFoundCount, deliveryUpdates, counts, conflict } =
         await deliverCalendarInvitationBatch({
           batch, createdAt: nowIso,
           kernel,
@@ -1297,6 +1301,7 @@ export function registerCalendarRoutes(app: FastifyInstance, deps: CalendarRoute
           classifiedAttendees,
           sharedIcsContent,
         });
+      if (reply.sent) return;
 
       const updatedEntity = await store.updateCalendarInvitationDeliveryResult(
         auth.scope,
@@ -1306,6 +1311,7 @@ export function registerCalendarRoutes(app: FastifyInstance, deps: CalendarRoute
           attendees: deliveryUpdates,
         },
       );
+      if (batch && !updatedEntity) throw Error('DELIVERY_UNCONFIRMED');
 
       if (sentCount === 0 && identityNotFoundCount === classifiedAttendees.length) {
         return reply.code(422).send({
@@ -1335,8 +1341,9 @@ export function registerCalendarRoutes(app: FastifyInstance, deps: CalendarRoute
       });
 
       const responseBody = toCalendarInvitationRecord(updatedEntity ?? createRes.invitation);
-      await claim?.complete(200, responseBody);
-      return reply.code(200).send(responseBody);
+      const body = conflict ? { ...responseBody, code: 'INTENT_MISMATCH' } : responseBody;
+      await claim?.complete(conflict ? 409 : 200, body);
+      return reply.code(conflict ? 409 : 200).send(body);
     } finally {
       await claim?.release();
     }

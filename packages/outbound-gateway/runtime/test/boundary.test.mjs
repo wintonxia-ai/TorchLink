@@ -61,3 +61,27 @@ test("submission and JMAP boundaries stay local to their authorized adapters", (
   assert.match(read(bff + "server.ts"), /const kernel = await GatewayBackedKernelAdapter\(/);
   assert.deepEqual(JSON.parse(read("packages/mcp-server/package.json")).dependencies, {});
 });
+
+test("runtime imports in the gateway have no cycle, including config and rich", () => {
+  const graph = new Map();
+  for (const file of readdirSync(new URL(ogw, root)).filter((f) => f.endsWith(".ts"))) {
+    const tree = ts.createSourceFile(file, read(ogw + file), ts.ScriptTarget.Latest);
+    const deps = [];
+    for (const stmt of tree.statements) {
+      if (!ts.isImportDeclaration(stmt) && !ts.isExportDeclaration(stmt)) continue;
+      const spec = stmt.moduleSpecifier?.text;
+      if (!spec?.startsWith("./") || stmt.isTypeOnly || stmt.importClause?.isTypeOnly) continue;
+      deps.push(spec.slice(2).replace(/\.js$/, ".ts"));
+    }
+    graph.set(file, deps);
+  }
+  const seen = new Set();
+  function visit(file, path = []) {
+    assert(!path.includes(file), "runtime cycle " + [...path, file].join(" -> "));
+    if (seen.has(file)) return;
+    for (const dep of graph.get(file)) visit(dep, [...path, file]);
+    seen.add(file);
+  }
+  for (const file of graph.keys()) visit(file);
+  assert(seen.has("config.ts") && seen.has("rich.ts") && seen.has("protocol.ts"));
+});

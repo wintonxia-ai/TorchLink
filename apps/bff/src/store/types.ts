@@ -196,6 +196,7 @@ export type IssueBotGatewayCredentialAtomicResult =
 export interface CommitBotApprovalAtomicInput {
   scope: IsolationScope;
   bot: BotEntity;
+  outbound?: { idempotencyKey: string; requestHash: string };
   bindingToken: BotBindingTokenRecord;
 }
 

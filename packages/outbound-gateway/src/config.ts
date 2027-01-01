@@ -3,8 +3,7 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 
 import { isIP } from "node:net";
 import { join } from "node:path";
-import { check, type Dict, Fault, key as hex, nonempty, object, parse } from "./protocol.js";
-import { hash } from "./rich.js";
+import { check, type Dict, Fault, hash, key as hex, nonempty, object, parse } from "./protocol.js";
 
 type Permissions = Partial<Record<"bcc" | "external" | "r2", boolean>>;
 type Rule = Permissions & { caller_subject: string; allow: string[]; policy_id: string; control: string };

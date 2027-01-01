@@ -73,7 +73,14 @@ async function admission(db: Pool, p: Principal, pending: Action, prepared: bool
 
 type Channel = Awaited<ReturnType<typeof prepare>>;
 
-async function transmit(db: Pool, p: Principal, a: Action, wire: Channel, cancelled: () => boolean) {
+async function transmit(
+  db: Pool,
+  p: Principal,
+  a: Action,
+  wire: Channel,
+  cancelled: () => boolean,
+  lease: AbortSignal,
+) {
   const end = performance.now() + 5000;
   const timer = setTimeout(wire.abort, 5000);
   try {
@@ -117,6 +124,7 @@ async function transmit(db: Pool, p: Principal, a: Action, wire: Channel, cancel
         console.error("RECEIPT_UNCONFIRMED");
         throw e;
       }
+      lease.throwIfAborted();
       return settle(db, p, a, proof);
     }
   } catch {
@@ -141,10 +149,18 @@ function permitted(p: Principal, i: Intent) {
   });
 }
 
-export async function send(config: Config, db: Pool, p: Principal, input: Intent, cancelled: () => boolean) {
+export async function send(
+  config: Config,
+  db: Pool,
+  p: Principal,
+  input: Intent,
+  cancelled: () => boolean,
+  lease: AbortSignal,
+) {
   const result = reply.bind(null, p);
   check(permitted(p, input), "FORBIDDEN");
   const stop = watch(p);
+  const signal = AbortSignal.any([stop.signal, lease]);
   let wire: Channel | undefined;
   try {
     const first = await register(db, p, input).catch(async (e) => {
@@ -158,22 +174,21 @@ export async function send(config: Config, db: Pool, p: Principal, input: Intent
     if (!first.won) return result(first.action);
     try {
       if (p.slot) p.box.auth = p.slot();
-      wire = await prepare(config, p.box, input, first.action.rfc_message_id, stop.signal);
+      wire = await prepare(config, p.box, input, first.action.rfc_message_id, signal, lease);
     } catch {
       console.error("PREPARATION_STOPPED");
     }
     let claim: Awaited<ReturnType<typeof admission>>;
     try {
-      claim = await admission(db, p, first.action, !!wire, stop.signal);
+      claim = await admission(db, p, first.action, !!wire, signal);
     } catch (e) {
       if (!(e instanceof CommitUnknown)) throw e;
       const row = await write(db, (c) => read(c, p, input.effect_key));
       return result(row.state === "claimed" ? await settle(db, p, row) : row, true);
     }
     if (!claim.won || claim.action.state !== "claimed" || !wire) return result(claim.action, true);
-    const guard = () =>
-      cancelled() || stop.signal.aborted || (p.slot && p.slot() !== p.box.auth) || !permitted(p, input);
-    return result(await transmit(db, p, claim.action, wire, guard), true, wire.ids);
+    const guard = () => cancelled() || signal.aborted || (p.slot && p.slot() !== p.box.auth) || !permitted(p, input);
+    return result(await transmit(db, p, claim.action, wire, guard, lease), true, wire.ids);
   } finally {
     stop.release();
     wire?.abort();

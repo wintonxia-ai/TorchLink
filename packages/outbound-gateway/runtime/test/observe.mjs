@@ -72,8 +72,11 @@ const context = { typed: process.env.OGW_PROFILE === "v2" };
 let mode = process.env.OGW_TEST_MODE;
 let resume;
 let wClient;
+let leaseClient;
+const watched = [];
 process.on("message", (m) => {
   mode = m.mode;
+  watched.length = 0;
   if (mode === "continue") resume?.();
   event("armed");
 });
@@ -93,7 +96,9 @@ tls.connect = (...args) => {
     });
     if (mode === "disconnect") socket.once("secureConnect", () => socket.destroy());
     if (mode === "blackhole") socket.pause();
+    const originalWrite = socket.write;
     wire.attach(args[0], socket, (callback, frame, get) => monitor(socket, callback, frame, get));
+    if ((mode === "lossW" || mode === "lossLeader") && socket.write !== originalWrite) watched.push(socket);
   }
   return socket;
 };
@@ -135,7 +140,13 @@ if (process.env.TEST_SLOTS) {
   const slots = new Map(Object.entries(JSON.parse(process.env.TEST_SLOTS)).map(([k, v]) => [join(root, k), v]));
   for (const [op, value] of Object.entries({
     lstatSync: () => ({ isFile: () => true }),
-    readFileSync: (p) => slots.get(p),
+    readFileSync: (p) => {
+      if (mode === "slotAbsent") {
+        event("slotUnavailable");
+        throw Error("unavailable");
+      }
+      return slots.get(p);
+    },
     realpathSync: (p) => p,
   })) {
     const original = fs[op];
@@ -145,6 +156,19 @@ if (process.env.TEST_SLOTS) {
 syncBuiltinESMExports();
 
 function monitor(socket, callback, frame, get) {
+  if (mode === "lossW" || mode === "lossLeader") {
+    // Hold before the operating system write. Require both real TLS channels on this generation.
+    const client = mode === "lossW" ? wClient : leaseClient;
+    if (!client || watched.length !== 2 || !watched.includes(socket) || watched.some((s) => s.destroyed))
+      throw Error("mount");
+    client.once("error", () => {
+      const destroyed = watched.filter((s) => s.destroyed).length;
+      save({ fault: mode, destroyed });
+      event("destroyed:" + destroyed);
+    });
+    event("callbackPending");
+    return true;
+  }
   if (intercept(mode, socket, wClient, callback, event)) return true;
   if (process.env.TEST_TARGETS) capture(socket, frame, event, JSON.parse(process.env.TEST_TARGETS), context, get);
   if (mode === "dropReceipt") {
@@ -165,7 +189,12 @@ const query = pg.Client.prototype.query;
 pg.Client.prototype.query = function (sql, ...args) {
   if (context.typed) trace(this, sql, args);
   if (typeof sql !== "string") return query.call(this, sql, ...args);
-  if (mode === "holdWrite" && this.user === "tl_ogw_writer" && sql.includes("from tl_ogw.outbound_actions"))
+  if (this.user === "tl_ogw_writer" && sql === "select pg_try_advisory_lock(7710,2) as held") leaseClient = this;
+  if (
+    (mode === "holdWrite" || mode === "lossW") &&
+    this.user === "tl_ogw_writer" &&
+    sql.includes("from tl_ogw.outbound_actions")
+  )
     wClient = this;
   if (!context.typed && this.user === "tl_ogw_reader") {
     if (sql === "BEGIN READ ONLY") event("readOnly");

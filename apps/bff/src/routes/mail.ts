@@ -60,7 +60,7 @@ import {
   sanitizeAttachmentMimeType,
 } from '../utils/attachment-security';
 import { openBatch, enforced, webState } from '../kernel/gateway';
-import { acquireIdempotencySlot, parseIdempotencyKeyHeader } from '../utils/idempotency';
+import { acquireIdempotencySlot, parseIdempotencyKeyHeader, validateIdempotencyKeyValue } from '../utils/idempotency';
 import {
   evaluateInboundMessageVerification,
   extractStrictSingleRfc5322Email,
@@ -1686,7 +1686,9 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
       }
 
       const headerIdempotencyKey = parsedHeaderKey.key;
-      const bodyIdempotencyKey = parsed.data.idempotency_key;
+      const bodyKey = validateIdempotencyKeyValue(parsed.data.idempotency_key);
+      if (!bodyKey.ok) return reply.code(bodyKey.status).send(bodyKey);
+      const bodyIdempotencyKey = bodyKey.key;
       if (
         headerIdempotencyKey &&
         bodyIdempotencyKey &&
@@ -1941,12 +1943,16 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
         const owner = source && source.draft.senderMode === approval.senderMode && source.draft.botId === approval.botId;
         const d = source?.draft;
         const same = d && d.subject === message.subject && d.body === message.bodyText && !d.bodyHtml && !d.quotedText && !d.perVendorOverrides &&
+          d.mode === 'new' && !d.threadId && !d.attachments.length && !message.attachments.length && !('bcc' in d) &&
           d.to.trim().toLowerCase() === message.to && (d.cc ?? '').trim().toLowerCase() === (message.cc ?? []).join(',');
         const consume = owner && same && await canPrincipalAccessDraft(store, auth, source) ? source.consumeFrozen : undefined;
         if (batch && !await batch.prepare([message])) return;
         const kernelRes = await kernel.submitEmail(message);
         rfc822MessageId = kernelRes.rfc822MessageId;
 
+        if (batch && kernelRes.rejectReason === 'INTENT_MISMATCH') return reply.code(409).send({
+          code: 'INTENT_MISMATCH', blocked: true, message: kernelRes.detail
+        });
         if (kernelRes.outcome === 'rejected') {
           await store.voidFrozenApproval(auth.scope, approval.freeze.actionId);
           const isUnprovisionedIdentity =
@@ -1991,7 +1997,7 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
           state: isUnknown ? 'in_flight_unknown' : 'accepted_by_provider',
           idempotencyKey: payload.idempotency_key,
           createdAt: nowIso,
-          statusDetail: isUnknown ? IN_FLIGHT_UNKNOWN_HONEST_NOTICE + (batch ? kernelRes.detail : '') : kernelRes.detail,
+          statusDetail: isUnknown && !batch ? IN_FLIGHT_UNKNOWN_HONEST_NOTICE : kernelRes.detail,
           requiresNewApprovalOnNotSent: isUnknown,
         };
 

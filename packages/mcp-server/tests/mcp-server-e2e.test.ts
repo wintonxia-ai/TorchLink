@@ -2042,3 +2042,27 @@ describe('TorchLink V2.20: @torchlink/mcp-server torchlink_download_attachment E
     }
   });
 });
+
+it.each([
+  [401, '401_UNAUTHENTICATED', 'UNAUTHENTICATED'], [403, 'REVOKED', 'REVOKED'],
+  [403, '403_FORBIDDEN', 'FORBIDDEN'], [404, 'HTTP_ERROR', 'NOT_FOUND'],
+  [400, 'HTTP_ERROR', 'INVALID_REQUEST'], [415, 'HTTP_ERROR', 'UNSUPPORTED_MEDIA_TYPE'],
+  [422, 'HTTP_ERROR', 'INVALID_REQUEST'], [500, 'UNKNOWN', 'UNAVAILABLE'],
+] as const)('lookup maps status %i and %s to the gateway dictionary', async (status, code, expected) => {
+  const { GatewayHttpError } = await import('../src/gateway-client');
+  const { dispatchToolCall } = await import('../src/tools');
+  const client = { execute: async () => { throw new GatewayHttpError('untrusted', status, undefined, code); } };
+  const reply = await dispatchToolCall(client as never, 'torchlink_lookup_action', { effect_key: 'c'.repeat(64) });
+  expect(reply.isError).toBe(true);
+  expect(JSON.parse(reply.content[0].text)).toEqual({ code: expected, message: expected, retryable: expected === 'UNAVAILABLE' });
+});
+
+it('lookup explicitly projects isError false and matching structured and text results', async () => {
+  const { dispatchToolCall } = await import('../src/tools');
+  const result = { effect_key: 'f'.repeat(64), action_id: 'fake', state: 'accepted', state_version: '2', error_code: null };
+  const client = { execute: async () => ({ result }) };
+  const reply = await dispatchToolCall(client as never, 'torchlink_lookup_action', { effect_key: result.effect_key });
+  expect(reply.isError).toBe(false);
+  expect(JSON.parse(reply.content[0].text)).toEqual(result);
+  expect(reply.structuredContent).toEqual(result);
+});

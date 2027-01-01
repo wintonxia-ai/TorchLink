@@ -7,7 +7,7 @@ import { reportRecipients, verifyReads, verifyRecord } from "./recipients.mjs";
 import { bare, exercise, report } from "./v2-fixture.mjs";
 import { assertWire } from "./wire.mjs";
 
-exercise(async ({ admin, call, bind, boxes, bindings, domain, state: { events, n, arm } }) => {
+exercise(async ({ admin, call, bind, boxes, bindings, domain, state: { events, n, arm, wait } }) => {
   const [bot, second, human] = bindings;
   const [, to, cc, bcc] = boxes;
   const send = (p, q, status) => call(p, "send", "/v2/outbound/send", q, status, "r2");
@@ -235,4 +235,81 @@ exercise(async ({ admin, call, bind, boxes, bindings, domain, state: { events, n
   console.log("bot=403 REVOKED jmap_delta=0");
   await deliver(human, message(human), null);
   console.log("takeover=accepted");
+
+  // Isolate W from (7710,2). Both injections hold the callback and discard the frame locally.
+  for (const [mode, lock] of [
+    ["lossW", 1],
+    ["lossLeader", 2],
+  ]) {
+    await pause(3100);
+    const f = message(human);
+    Object.assign(f.intent, { cc: [], bcc: [], attachments: [] });
+    f.blobs = [];
+    f.intent_sha256 = hash("TL-INTENT/v2", f.intent);
+    const before = events.length;
+    await arm(mode);
+    const index = n("callbackPending");
+    const response = send(human, f);
+    await wait("callbackPending", index);
+    assert(/^ogw_dev_[a-f0-9]{20}$/.test(admin.database));
+    const held = await admin.query(`select pid,objid from pg_locks join pg_stat_activity using(pid)
+      where datname=current_database() and usename='tl_ogw_writer' and locktype='advisory'
+      and granted and classid=7710 and objid in (1,2) and objsubid=2 order by objid`);
+    assert.deepEqual(
+      held.rows.map((r) => Number(r.objid)),
+      [1, 2],
+    );
+    assert.notEqual(held.rows[0].pid, held.rows[1].pid);
+    const target = held.rows[lock - 1].pid;
+    const killed = await admin.query(
+      `select pg_terminate_backend(pid) ok from pg_stat_activity
+      where pid=$1 and datname=current_database() and usename='tl_ogw_writer'`,
+      [target],
+    );
+    assert(killed.rows[0].ok);
+    const res = await response;
+    const prior = await query(f);
+    const span = events.slice(before);
+    console.log(
+      mode,
+      "http",
+      res.status,
+      "closed",
+      span.filter((e) => e === "destroyed:2").length,
+      "state",
+      prior.state,
+    );
+    assertWire(span, 1, 2);
+    assert.equal(span.filter((e) => e === "destroyed:2").length, 1);
+    assert.equal(res.status, 202);
+    assert.equal(res.body.action.error_code, "UNCONFIRMED");
+    assert.equal(prior.state, "reconcile_pending");
+    assert(!prior.jmap_email_id && !prior.jmap_submission_id);
+    if (lock === 1) {
+      await arm("slotAbsent");
+      const pos = events.length;
+      const failure = await call(human, "reconcile", "/v1/outbound/actions/" + f.effect_key + "/reconcile", {});
+      const row = await query(f);
+      const audit = await admin.query(
+        "select event_type,reason from tl_ogw.audit_events where action_id=$1 and state_version=$2",
+        [row.action_id, row.state_version],
+      );
+      console.log(
+        "slot failure",
+        failure.status,
+        row.error_code,
+        "version delta",
+        Number(row.state_version) - Number(prior.state_version),
+        "events",
+        audit.rowCount,
+      );
+      assert.equal(failure.status, 202);
+      assert.equal(row.error_code, "LOOKUP_FAILED");
+      assert.equal(Number(row.state_version), Number(prior.state_version) + 1);
+      assert.deepEqual(audit.rows, [{ event_type: "unresolved", reason: "LOOKUP_FAILED" }]);
+      assert.equal(n("slotUnavailable"), 1);
+      assert(!events.slice(pos).some((e) => ["jmap", "wireWrite", "upload", "session", "rpc"].includes(e)));
+    }
+    await arm("normal");
+  }
 }).catch(report);

@@ -8,7 +8,7 @@ import { createBffServer } from "../src/server.ts";
 import { PgBffStore } from "../src/store/pg-store.ts";
 import { StalwartKernelAdapter } from "../src/kernel/stalwart-kernel-adapter.ts";
 import { InMemoryStalwartAdapter } from "../src/kernel/in-memory-stalwart-adapter.ts";
-import { offboard } from "../src/kernel/gateway.ts";
+import { bindingGuard, offboard, openBatch, registerBox } from "../src/kernel/gateway.ts";
 import { dispatchToolCall, TORCHLINK_MCP_TOOLS } from "../../../packages/mcp-server/src/tools.ts";
 import { TorchLinkGatewayClient } from "../../../packages/mcp-server/src/gateway-client.ts";
 import { key, settings, sender, receiver } from "../../../packages/outbound-gateway/runtime/test/fixtures.mjs";
@@ -94,16 +94,52 @@ async function seedDraft(db, subject = "local") {
   return id;
 }
 
+// Record only an anonymous stage and a SQLSTATE, never text, SQL or request values.
 async function exerciseDrafts(db, store) {
+  const faults = [];
+  function observed(label) {
+    return new PgBffStore({
+      query: db.query.bind(db),
+      async connect() {
+        const client = await db.connect();
+        return { release: () => client.release(), async query(sql, ...args) {
+          try { return await client.query(sql, ...args); }
+          catch (e) {
+            const stage = sql.startsWith("LOCK TABLE") ? "lock" : "other";
+            const state = /^[A-Z0-9]{5}$/.test(e.code) ? e.code : "unknown";
+            console.log("draft-fault", label, stage, state);
+            faults.push([label, stage, state]);
+            throw e;
+          }
+        }};
+      }
+    });
+  }
   const count = async (id) => (await db.query("select 1 from compose_drafts where draft_id=$1",[id])).rowCount;
   const get = (id) => store.getDraftRecord(scope, id);
   const one = await seedDraft(db);
-  const [v1,v2] = await Promise.all([get(one), get(one)]);
+  const competing = observed("race");
+  const [v1,v2] = await Promise.all([competing.getDraftRecord(scope,one), competing.getDraftRecord(scope,one)]);
   const races = await Promise.all([v1.consumeFrozen(),v2.consumeFrozen()]);
   assert.equal(races.filter(Boolean).length,1);
   assert.equal(await v1.consumeFrozen(),false);
   assert.equal(await count(one),0);
 
+  console.log("draft-race", races.filter(Boolean).length, "conflicts", faults.length);
+  assert(faults.length <= 1 && faults.every(([,stage,code]) => stage === "lock" && code === "55P03"));
+  const held = await seedDraft(db);
+  const frozen = await observed("held").getDraftRecord(scope,held);
+  const blocker = await db.connect();
+  try {
+    await blocker.query("BEGIN");
+    await blocker.query("LOCK TABLE compose_drafts IN SHARE UPDATE EXCLUSIVE MODE");
+    assert.equal(await frozen.consumeFrozen(), false);
+    assert.deepEqual(faults.at(-1), ["held", "lock", "55P03"]);
+    assert.equal(await count(held), 1);
+  } finally {
+    await blocker.query("ROLLBACK");
+    blocker.release();
+  }
   const edited = await seedDraft(db);
   const source = await get(edited);
   const writer = await db.connect();
@@ -156,7 +192,10 @@ async function exerciseDrafts(db, store) {
       return { release: () => client.release(), async query(sql, ...args) {
         if (sql.startsWith("DELETE")) deletes++;
         const result = await client.query(sql,...args);
-        if (sql === "COMMIT") throw Error("injected acknowledgement loss");
+        if (sql === "COMMIT") {
+          console.log("draft-fault injected commit SQLSTATE=none command", result.command);
+          throw Error("injected acknowledgement loss");
+        }
         return result;
       }};
     },
@@ -213,7 +252,13 @@ async function suite({ admin, env, keys, bindings, bind, boxes, domain, state: {
   // Only the six management channels are simulated. Never change sandbox credentials.
   const channels = new InMemoryStalwartAdapter();
   kernel.revokeBotCredentialsParallel = (input) => channels.revokeBotCredentialsParallel(input);
-  const { app } = await createBffServer({ store, kernel });
+  const publishMailbox = async (owner, candidate) => {
+    assert.equal(candidate, undefined);
+    assert.equal(owner.caller_subject, bindings[0].caller_subject);
+    const { account_id, identity_id, policy_id } = bindings[0];
+    return { account_id, identity_id, policy_id };
+  };
+  const { app } = await createBffServer({ store, kernel, publishMailbox });
   const web = (url, payload, idem) =>
     app.inject({
       method: "POST",
@@ -252,6 +297,18 @@ async function suite({ admin, env, keys, bindings, bind, boxes, domain, state: {
       }),
     );
     const { actionId, approvalId, bindingDigest, fencingEpoch } = result.isolatedPreviews[0].approvalFreeze;
+    if (source) {
+      const payload = { approval_id: approvalId, expected_binding_digest: bindingDigest, fencing_epoch: fencingEpoch };
+      const route = "mail/actions/" + actionId + "/send";
+      const before = n("batch");
+      const reserved = "ogw:" + key();
+      const bad = await web(route, { ...payload, idempotency_key: reserved });
+      const header = await web(route, payload, reserved);
+      const conflict = await web(route, { ...payload, idempotency_key: key() }, key());
+      console.log("web keys", bad.statusCode, header.statusCode, conflict.statusCode, "writes", n("batch") - before);
+      assert.deepEqual([bad.statusCode,header.statusCode,conflict.statusCode,n("batch")-before], [400,400,409,0]);
+      assert.equal(bad.json().reason, "invalid_idempotency_key");
+    }
     return web("mail/actions/" + actionId + "/send", {
       approval_id: approvalId,
       expected_binding_digest: bindingDigest,
@@ -273,30 +330,71 @@ async function suite({ admin, env, keys, bindings, bind, boxes, domain, state: {
       ? (await ok(execute("preview_calendar_invitation", payload))).result
       : await ok(web("calendar/invitations/preview", payload));
     const confirm = { ...payload, icalUid, sequence, previewDigest };
-    return bot
+    const submit = () => bot
       ? execute("confirm_calendar_invitation", { ...confirm, idempotencyKey: key() })
       : web("calendar/invitations/confirm", confirm, key());
+    const response = await submit();
+    const dto = bot ? response.json().result : response.json();
+    const sent = dto?.attendees?.[0];
+    const counted = /^[a-f0-9]{64} [a-f0-9-]{36} /.test(sent?.deliveryError);
+    console.log("calendar", response.statusCode, dto?.pendingCount, sent?.deliveryStatus, "receipt", counted);
+    assert.equal(response.statusCode,200);
+    if (process.env.OGW_BASE_URL === base) {
+      assert.equal(dto.pendingCount,0);
+      assert.equal(sent.deliveryStatus,"sent");
+      assert(counted);
+      const before = [n("batch"),n("readOnly"),kernelCalls];
+      const replay = await submit();
+      const deltas = [n("batch")-before[0], n("readOnly")-before[1], kernelCalls-before[2]];
+      console.log("calendar alias replay",replay.statusCode,"post/get/provider",deltas);
+      assert.deepEqual(deltas,[0,1,0]);
+      assert.equal(replay.statusCode,200);
+      assert.equal(replay.json().result.first,false);
+      assert.equal(replay.json().result.pendingCount,0);
+    } else {
+      assert.equal(dto.pendingCount,1);
+      assert.equal(sent.deliveryStatus,"pending");
+      assert.equal(dto.status,"preview");
+      const stored = await db.query("SELECT status FROM calendar_invitations WHERE ical_uid=$1 AND sequence=$2",[icalUid,sequence]);
+      assert.deepEqual(stored.rows,[{status:"preview"}]);
+    }
+    return response;
   }
   const actions = async () =>
     (await admin.query("select * from tl_ogw.outbound_actions order by created_at desc")).rows;
-  async function verify(name, fn) {
+  async function verify(name, fn, size = 1) {
     await pause(3100);
     const start = events.length;
     const before = (await actions()).length;
     const response = await fn();
-    verifyRecord(events,"accepted",1);
+    verifyRecord(events,"accepted",size);
     const rows = await actions();
     assert.equal(rows.length, before + 1);
     assertWire(events.slice(start),1,2);
-    reportRecipients(events.slice(start), 1);
+    reportRecipients(events.slice(start), size);
     assert(rows[0].state === "accepted" && rows[0].jmap_email_id && rows[0].jmap_submission_id);
     assert(rows[0].wire_id === bare(rows[0].effect_key, domain));
     const audit = await admin.query(
       "select reason,event_type from tl_ogw.audit_events where action_id=$1 and state_version=$2",
       [rows[0].action_id,rows[0].state_version],
     );
-    assert.deepEqual(audit.rows,[{reason:"R2:A",event_type:"accepted_direct"}]);
-    const { raw } = await boxes[1].inbox(rows[0].wire_id);
+    assert.deepEqual(audit.rows,[{reason:"R2:"+"A".repeat(size),event_type:"accepted_direct"}]);
+    const { raw, m } = await boxes[1].inbox(rows[0].wire_id);
+    if (name.startsWith("draft-")) {
+      const to = m.to?.map(x => x.email);
+      const cc = (m.cc ?? []).map(x => x.email);
+      console.log(name,"header counts",to?.length,cc.length,"ledger counts",rows[0].to_list.length,rows[0].cc_list.length);
+      assert.deepEqual(to,[receiver]);
+      assert.deepEqual(cc,size===2?[boxes[2].sender_address]:[]);
+      assert.deepEqual(rows[0].to_list,to);
+      assert.deepEqual(rows[0].cc_list,cc);
+      assert.deepEqual(rows[0].bcc_list,[]);
+      if (size===2) {
+        const copy=await boxes[2].inbox(rows[0].wire_id);
+        assert.deepEqual(copy.m.cc.map(x=>x.email),cc);
+        console.log(name,"copy inbox=1");
+      }
+    }
     if (name.includes("ics")) assert(raw.includes("text/calendar") && raw.includes("application/ics"));
     assert.equal(direct, 0);
     console.log(name, "single=1 accepted ids=2 inbox=1 direct=0");
@@ -306,6 +404,45 @@ async function suite({ admin, env, keys, bindings, bind, boxes, domain, state: {
     const address = await app.listen({ port: 0, host: "127.0.0.1" });
     const client = new TorchLinkGatewayClient({ botCredential: credential, bffUrl: address, timeoutMs: 12000 });
     const tool = (name, args) => dispatchToolCall(client, "torchlink_" + name, args);
+    const root = "ogw:" + key();
+    const names = ["ogw:" + key(),"ogw:" + key()];
+    const winners = await Promise.all(names.map(alias => store.reserveOutbound(scope, [alias,root], key(), { nonce:key() })));
+    const reserved = await store.outboundSlots(scope,[...names,root]);
+    const nonceCount = new Set(reserved.map(row => row.responseJson.nonce)).size;
+    console.log("reservation", winners.filter(Boolean).length, reserved.length, nonceCount);
+    assert.equal(winners.filter(Boolean).length,1);
+    assert.equal(reserved.length,2);
+    assert.equal(nonceCount,1);
+    assert(reserved.some(r=>r.idempotencyKey===names[winners.indexOf(true)]));
+    assert(reserved.some(r=>r.idempotencyKey===root));
+
+    // The control plane here is private to this test. Both mailbox slots were bound before approval.
+    const bot = await store.getBot(scope,"dev");
+    bot.stalwartAccountId = bindings[0].account_id;
+    const outbound = bindingGuard(bot);
+    await db.query("UPDATE bot_identities SET lifecycle_state='pending_approval' WHERE bot_id='dev'");
+    const approval = () => store.commitBotApprovalAtomic({scope, bot, outbound, bindingToken:{
+      ...scope, botId:bot.record.id, tokenId:key(), tokenSha256:key(), tokenHint:"****", fencingEpoch:bot.fencingEpoch,
+      issuedAt:new Date(), expiresAt:new Date(Date.now()+60000)
+    }});
+    const results = await Promise.all([approval(), approval()]);
+    const marked = await store.getInternalIdempotencyKey(scope,outbound.idempotencyKey);
+    console.log("approval CAS",results.filter(x=>x.ok).length,"guard",marked?.statusCode);
+    assert.equal(results.filter(x=>x.ok).length,1);
+    assert.equal(marked.statusCode,0);
+    await assert.rejects(registerBox(store,bot,async()=>{throw Error("injected");}),/UNAVAILABLE/);
+    const again=new PgBffStore(db);
+    const assertPending=await again.getInternalIdempotencyKey(scope,outbound.idempotencyKey);
+    assert.equal(assertPending.requestHash,outbound.requestHash);
+    assert.equal(assertPending.statusCode,0);
+    const postedBefore=n("batch");
+    await assert.rejects(openBatch({store,bot,scope},sender,"send_email",{}, {effect:key()},{}),/REVOKED/);
+    const verified = await web("bots/dev/confirm-binding",{});
+    console.log("manager verification",verified.statusCode,"post",n("batch")-postedBefore);
+    assert.equal(verified.statusCode,200);
+    assert.equal(verified.json().bound,true);
+    assert.equal((await again.getInternalIdempotencyKey(scope,outbound.idempotencyKey)).statusCode,200);
+    assert.equal(n("batch"),postedBefore);
     const legacy = await verify("no-key", () => ok(execute("send_email", mail())));
     const stable = legacy.result.submissions[0].effect_key;
     assert(/^[0-9a-f]{64}$/.test(stable));
@@ -350,6 +487,7 @@ async function suite({ admin, env, keys, bindings, bind, boxes, domain, state: {
     assert.equal(TORCHLINK_MCP_TOOLS.length, 20);
     assert(TORCHLINK_MCP_TOOLS[19].annotations.readOnlyHint);
     const found = await tool("lookup_action", { effect_key: stable });
+    assert.equal(found.isError,false);
     assert(!found.isError && found.structuredContent.effect_key === stable);
     assert.deepEqual(JSON.parse(found.content[0].text), found.structuredContent);
     assert.equal(Object.keys(found.structuredContent).length,5);
@@ -369,6 +507,30 @@ async function suite({ admin, env, keys, bindings, bind, boxes, domain, state: {
     );
     assert.deepEqual(after, snapshot);
     console.log("lookup 20 reader=3 tuples=0+0 lastUsed unchanged JMAP=0");
+    for (const [tag, copy, clear] of [["original",true,false],["cleared",true,true],["plain",false,false]]) {
+      const draft = await seedDraft(db,mail().subject);
+      await db.query("update compose_drafts set sender_mode='bot',bot_id='dev',cc_addr=$2 where draft_id=$1",
+        [draft,copy?boxes[2].sender_address:null]);
+      const input = {draftId:draft, effect_key:key(), ...(clear?{cc:""}:{})};
+      const count = copy && !clear ? 2 : 1;
+      const initialThreads = await threads();
+      const response = await verify("draft-"+tag,()=>ok(execute("send_email",input)),count);
+      const result=response.result;
+      const remaining=Number(!!await store.getDraftRecord(scope,draft));
+      const consumed=Number(result.draftIdConsumed===draft);
+      const created=(await threads())-initialThreads;
+      console.log("draft",tag,"copies",result.cc.length,"remaining",remaining,"consumed",consumed,"threads",created);
+      assert.equal(result.deliveryStatus,"accepted");
+      assert.deepEqual(result.cc,count===2?[boxes[2].sender_address]:[]);
+      assert.equal(result.draftIdConsumed,clear?null:draft);
+      assert.deepEqual([remaining,consumed,created],[Number(clear),Number(!clear),1]);
+      const sent = n("batch");
+      const replay=await ok(execute("send_email",input));
+      assert.equal(replay.result.first,false);
+      assert.equal(n("batch"),sent);
+      assert.equal(await threads(),initialThreads+1);
+      assert.equal(Number(!!await store.getDraftRecord(scope,draft)),remaining);
+    }
     const subject = mail().subject;
     const id = await seedDraft(db,subject);
     const webMail = await verify("web", () => ok(sendWeb({id,subject})));

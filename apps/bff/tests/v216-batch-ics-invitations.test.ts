@@ -171,6 +171,10 @@ describe('V2.16 Batch RFC 5545/6047 ICS Invitations, Inbound METHOD:REPLY RSVP &
         if (sql.includes('UPDATE calendar_invitations SET updated_at = NOW()')) {
           return { rows: [invRow], rowCount: 1 };
         }
+        if (sql.startsWith('UPDATE calendar_invitation_attendees SET delivery_status = $6,')) {
+          const matches = values[0] === invRow.invitation_id && values[4] === attRow.attendee_email;
+          return { rows: [], rowCount: matches ? 1 : 0 };
+        }
         if (sql.includes('UPDATE calendar_invitation_attendees SET partstat =')) {
           return { rows: [{ invitation_id: 'calinv_pg_1' }], rowCount: 1 };
         }
@@ -248,6 +252,11 @@ describe('V2.16 Batch RFC 5545/6047 ICS Invitations, Inbound METHOD:REPLY RSVP &
         ],
       });
       expect(updated?.status).toBe('sent');
+      await expect(pgStore.updateCalendarInvitationDeliveryResult(scope, 'calinv_pg_1', {
+        status: 'preview',
+        attendees: [{ attendeeEmail: 'missing@example.test', deliveryStatus: 'pending' }],
+      })).rejects.toThrow('DELIVERY_UNCONFIRMED');
+      expect(queries.at(-1)?.sql).toBe('ROLLBACK');
 
       const found = await pgStore.getCalendarInvitationById(scope, 'calinv_pg_1');
       expect(found?.invitationId).toBe('calinv_pg_1');

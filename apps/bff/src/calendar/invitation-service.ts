@@ -45,8 +45,8 @@ export function timingSafeHexEqual(a: string, b: string): boolean {
 
 export function toCalendarInvitationRecord(
   entity: CalendarInvitationEntity,
-): CalendarInvitationRecord {
-  return CalendarInvitationRecordSchema.parse({
+): CalendarInvitationRecord & { pendingCount: number } {
+  const record = CalendarInvitationRecordSchema.parse({
     invitationId: entity.invitationId,
     deliveryId: entity.invitationId,
     icalUid: entity.icalUid,
@@ -83,6 +83,7 @@ export function toCalendarInvitationRecord(
       updatedAt: att.updatedAt,
     })),
   });
+  return { ...record, pendingCount: entity.attendees.filter(a => a.deliveryStatus === 'pending').length };
 }
 
 export function summarizeInvitationRsvp(entity: CalendarInvitationEntity): InvitationRsvpSummary {
@@ -183,6 +184,7 @@ export interface DeliverCalendarInvitationBatchInput {
 }
 
 export interface DeliverCalendarInvitationBatchResult {
+  conflict?: boolean;
   counts: { failedCount: number; pendingCount: number };
   finalStatus: CalendarInvitationStatus;
   sentCount: number;
@@ -326,16 +328,20 @@ export async function deliverCalendarInvitationBatch(
     });
 
   }
-  if (input.batch && !await input.batch.prepare(messages)) throw Error('BATCH_RESERVED');
+  let conflict = false;
+  if (input.batch && !await input.batch.prepare(messages)) return {
+    counts: { failedCount: 0, pendingCount: messages.length }, finalStatus: 'preview', sentCount, identityNotFoundCount, deliveryUpdates
+  };
   for (const m of messages) {
     const att = { email: m.to };
     const kernelRes = await kernel.submitCalendarInvitationEmail(m);
+    if (kernelRes.rejectReason === 'INTENT_MISMATCH') conflict = true;
     if (kernelRes.outcome === 'accepted') {
       sentCount += 1;
       deliveryUpdates.push({
         attendeeEmail: att.email,
         deliveryStatus: 'sent',
-        deliveryError: null,
+        deliveryError: input.batch ? kernelRes.detail : null,
         rfcMessageId: kernelRes.rfc822MessageId,
       });
     } else {
@@ -361,11 +367,12 @@ export async function deliverCalendarInvitationBatch(
       ? method === 'CANCEL'
         ? 'cancelled'
         : 'sent'
-      : sentCount > 0
+      : counts.pendingCount > 0 ? 'preview' : sentCount > 0
         ? 'partial_failed'
         : 'failed';
 
   return {
+    conflict,
     finalStatus,
     counts,
     sentCount,

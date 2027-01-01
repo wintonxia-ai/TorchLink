@@ -46,7 +46,7 @@ import type { SelfHostedMailKernelAdapter } from '../kernel/types';
 import type { BffStore, BotEntity } from '../store/types';
 import { acquireIdempotencySlot } from '../utils/idempotency';
 
-import { enforced, registerBox, revokeSubject, type Publisher } from '../kernel/gateway';
+import { bindingGuard, enforced, registerBox, revokeSubject, type Publisher } from '../kernel/gateway';
 
 export interface BotsRouteDeps {
   publishMailbox?: Publisher;
@@ -703,9 +703,12 @@ export function registerBotRoutes(app: FastifyInstance, deps: BotsRouteDeps): vo
         commitResult = await store.commitBotApprovalAtomic({
           scope: auth.scope,
           bot: updatedEntity,
+          outbound: enforced(store) ? bindingGuard(updatedEntity) : undefined,
           bindingToken: bindingTokenRecord,
         });
       } catch (dbErr) {
+        if (enforced(store) && dbErr instanceof Error && dbErr.message === 'APPROVAL_UNCONFIRMED')
+          return reply.code(503).send({ code: 'APPROVAL_UNCONFIRMED' });
         // P0-1 Compensation: DB commit failed after mail-kernel provisioning -> immediately clear kernel secrets
         // so zero live-secret orphan accounts and zero orphan binding tokens remain!
         const dbReason = dbErr instanceof Error ? dbErr.message : '控制面数据库原子事务提交失败';
@@ -769,7 +772,7 @@ export function registerBotRoutes(app: FastifyInstance, deps: BotsRouteDeps): vo
       }
 
       const saved = commitResult.bot;
-      if (enforced(store)) await registerBox(saved, deps.publishMailbox, provisioned.fresh ? internalMailboxSecret : undefined);
+      if (enforced(store)) await registerBox(store, saved, deps.publishMailbox, provisioned.fresh ? internalMailboxSecret : undefined);
       // V2.2: Automatically issue real Ed25519 X.509 certificate upon Bot approval
       const { stored: issuedCert, publicInfo: publicCert } = issueBotX509Certificate({
         botId: saved.record.id,
@@ -824,6 +827,17 @@ export function registerBotRoutes(app: FastifyInstance, deps: BotsRouteDeps): vo
     } finally {
       await idem.claim?.release();
     }
+  });
+
+  app.post<{ Params: { id: string } }>('/api/v1/bots/:id/confirm-binding', async (request, reply) => {
+    const auth = await authenticateRequest(request, reply, store, security);
+    if (!auth || forbidOpsAdminSensitiveRead(auth, reply, 'Bot 绑定复核')) return;
+    if (!isApprovalManager(auth.principal)) return reply.code(403).send({ code: 'FORBIDDEN' });
+    const bot = await store.getBot(auth.scope, request.params.id);
+    if (!bot) return reply.code(404).send({ code: 'NOT_FOUND' });
+    if (!enforced(store) || bot.record.status !== 'active') return reply.code(409).send({ code: 'BINDING_CONFLICT' });
+    await registerBox(store, bot, deps.publishMailbox);
+    return { bound: true };
   });
 
   // 11c-v21. PATCH /api/v1/bots/:id/business-card & /api/v1/bots/:id/card (operator/manager allowed; ops_admin 403)

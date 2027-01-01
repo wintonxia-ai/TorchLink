@@ -46,7 +46,7 @@ async function start() {
   const writer = pool(config.writer, "writer");
   const reader = pool(config.reader, "reader");
   let ready = false;
-  let lease: PoolClient | undefined;
+  let lease: { client: PoolClient; loss: AbortController } | undefined;
   let running: Promise<boolean> | undefined;
 
   async function verify() {
@@ -62,18 +62,25 @@ async function start() {
       config.upgraded = JSON.parse(w).v2;
       if (!lease) {
         const lock = await writer.connect();
+        const loss = new AbortController();
+        const lose = () => {
+          if (loss.signal.aborted) return;
+          if (lease?.client === lock) {
+            ready = false;
+            lease = undefined;
+          }
+          loss.abort();
+          lock.release(true);
+        };
+        lock.once("error", lose);
         try {
           check((await lock.query("select pg_try_advisory_lock(7710,2) as held")).rows[0].held);
+          check(connected(lock) && !loss.signal.aborted);
+          lease = { client: lock, loss };
         } catch (e) {
-          lock.release(true);
+          lose();
           throw e;
         }
-        lease = lock;
-        lock.once("error", () => {
-          ready = false;
-          lease = undefined;
-          lock.release(true);
-        });
       }
       ready = true;
     } catch {
@@ -166,8 +173,9 @@ async function start() {
       const i = p.space ? richIntent(input, p.box.sender_address) : intent(input, p.box);
       if (p.space)
         check(i.effect_key === p.claims?.effect_key && i.intent_sha256 === p.claims?.intent_sha256, "FORBIDDEN");
-      const cancelled = () => res.destroyed || !ready || !leader || !connected(leader) || leader !== lease;
-      return send(config, writer, p, i, cancelled);
+      check(leader, "UNAVAILABLE");
+      const cancelled = () => res.destroyed || !ready || leader !== lease || !connected(leader.client);
+      return send(config, writer, p, i, cancelled, leader.loss.signal);
     }
     if (post && url === "/v1/outbound/revocations") {
       const input = await json(req);

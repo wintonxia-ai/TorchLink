@@ -1,5 +1,17 @@
 import { createHash } from "node:crypto";
 
+export function hash(tag: string, value: unknown) {
+  const canonical = JSON.stringify(value, (_, x) => {
+    if (typeof x === "number") check(Number.isSafeInteger(x));
+    if (!x || typeof x !== "object" || Array.isArray(x)) return x;
+    const keys = Object.keys(x).sort();
+    return Object.fromEntries(keys.map((k) => [k, x[k]]));
+  });
+  return createHash("sha256")
+    .update(tag + "\0" + canonical)
+    .digest("hex");
+}
+
 const statuses = {
   INVALID_REQUEST: 400,
   UNAUTHENTICATED: 401,

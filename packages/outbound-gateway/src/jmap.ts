@@ -232,7 +232,14 @@ function receive(socket: TLSSocket) {
   });
 }
 
-export async function prepare(config: Config, box: Box, input: Intent, bareId: string, stop: AbortSignal) {
+export async function prepare(
+  config: Config,
+  box: Box,
+  input: Intent,
+  bareId: string,
+  stop: AbortSignal,
+  lease?: AbortSignal,
+) {
   const signal = AbortSignal.any([AbortSignal.timeout(input.rich ? 15000 : 3000), stop]);
   const { drafts, sent, upload, core, caps } = await discover(config, box, signal);
   signal.throwIfAborted();
@@ -257,8 +264,8 @@ export async function prepare(config: Config, box: Box, input: Intent, bareId: s
   }
   const body = batch(box, input, bareId, drafts, sent, ids, blobId);
   if (input.rich) check(body.length <= Number(core.maxSizeRequest));
-  const primary = await channel(url, signal);
-  const spare = input.rich ? await channel(url, signal).catch(() => null) : null;
+  const primary = await channel(url, signal, lease);
+  const spare = input.rich ? await channel(url, signal, lease).catch(() => null) : null;
   if (signal.aborted) {
     primary.abort();
     spare?.abort();
@@ -330,7 +337,8 @@ function frame(url: URL, box: Box, body: Buffer) {
     body,
   ]);
 }
-async function channel(url: URL, signal: AbortSignal) {
+async function channel(url: URL, signal: AbortSignal, lease?: AbortSignal) {
+  signal.throwIfAborted();
   const socket = connect({
     host: url.hostname,
     port: Number(url.port || 443),
@@ -338,6 +346,8 @@ async function channel(url: URL, signal: AbortSignal) {
     servername: url.hostname.includes(":") || /^[\d.]+$/.test(url.hostname) ? undefined : url.hostname,
   });
   const abort = () => socket.destroy();
+  lease?.addEventListener("abort", abort, { once: true });
+  socket.once("close", () => lease?.removeEventListener("abort", abort));
   try {
     await new Promise<void>((resolve, reject) => {
       signal.addEventListener("abort", abort);

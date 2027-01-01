@@ -53,7 +53,7 @@ const full = {
 };
 async function run(
   t,
-  { direct = {}, extra = {}, bad = false, closed = false, expired = false, conflict = false } = {},
+  { direct = {}, extra = {}, bad = false, closed = false, expired = false, conflict = false, fault } = {},
 ) {
   const calls = [],
     events = [],
@@ -78,6 +78,8 @@ async function run(
     return req;
   };
   let channels = 0;
+  const lease = new AbortController();
+  const sockets = [];
   tls.connect = (options) => {
     const index = ++channels;
     checks.push(options.rejectUnauthorized);
@@ -93,6 +95,7 @@ async function run(
       write(frame, done) {
         const { methodCalls } = JSON.parse(frame.subarray(frame.indexOf("\r\n\r\n") + 4));
         calls.push([index, methodCalls]);
+        if (fault === "attempted") return true;
         done();
         const response =
           index === 1
@@ -108,6 +111,7 @@ async function run(
         );
       },
     });
+    sockets.push(socket);
     wire.attach(options, socket, (_, frame, get) => {
       capture(socket, frame, event, ["t"], context, get);
     });
@@ -118,11 +122,21 @@ async function run(
     return socket;
   };
   syncBuiltinESMExports();
-  const prepared = await prepare(config, box, input, "message", new AbortController().signal);
+  const prepared = await prepare(config, box, input, "message", lease.signal, lease.signal);
   assert.equal(channels, 2);
   assert.deepEqual(checks, [true, true, true, true]);
   assert.equal(calls.length, 0);
   event("claimed");
+  if (fault) {
+    const attempted = fault === "attempted";
+    const pending = attempted ? prepared.write() : null;
+    lease.abort();
+    assert(sockets.every((s) => s.destroyed));
+    assert.equal(prepared.attempted(), attempted);
+    if (pending) await assert.rejects(pending);
+    assertWire(events, attempted ? 1 : 0, 2);
+    return;
+  }
   await prepared.write();
   const pair = receipt(await prepared.reply, box, "message", rich, prepared.observed);
   const action = { to_list: ["t"], cc_list: [], bcc_list: [] };
@@ -157,3 +171,6 @@ for (const [label, options, expected] of [
   test("preconnected extra read: " + label, async (t) => {
     assert.deepEqual(await run(t, options), expected);
   });
+
+for (const fault of ["before", "attempted"])
+  test("loss aborts both generation sockets " + fault, (t) => run(t, { fault }));

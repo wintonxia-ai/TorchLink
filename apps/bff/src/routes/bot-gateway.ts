@@ -823,6 +823,7 @@ function toBotCalendarInvitationSummary(inv: CalendarInvitationEntity) {
 
 function toBotCalendarInvitationDetail(inv: CalendarInvitationEntity) {
   return {
+    pendingCount: inv.attendees.filter(a => a.deliveryStatus === 'pending').length,
     ...toBotCalendarInvitationSummary(inv),
     description: inv.description,
     previewDigest: inv.previewDigest,
@@ -2165,9 +2166,9 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           });
         }
         sourceDraft = existingRecord.draft;
-            if (!params.templateId && !params.replyToThreadId && !params.to && !params.cc && !params.attachments &&
-              params.subject === undefined && params.bodyText === undefined && params.bodyHtml === undefined)
-              consume = existingRecord.consumeFrozen;
+            if (params.templateId === undefined && params.replyToThreadId === undefined && params.to === undefined &&
+              params.cc === undefined && params.attachments === undefined && params.subject === undefined &&
+              params.bodyText === undefined && params.bodyHtml === undefined) consume = existingRecord.consumeFrozen;
       }
 
       const effectiveToInput = params?.to !== undefined ? params.to : sourceDraft?.to;
@@ -2534,6 +2535,7 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         uploadedAttachmentBlobIds?: Record<string, string>;
         detail: string;
       }> = [];
+          let conflict = false;
 
       // Submit through real SelfHostedMailKernelAdapter using strictly THIS Bot's own mailboxAddress
           const messages = toParsed.emails.map((recipient, idx) => {
@@ -2555,11 +2557,24 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           ...(referencesHeader.length > 0 ? { references: referencesHeader } : {}),
             };
           });
+          const original = sourceDraft;
+          if (original && consume) {
+            const to = normalizeEmailList(original.to);
+            const cc = normalizeEmailList(original.cc);
+            const same = original.mode === 'new' && !original.threadId && !original.quotedText && !original.perVendorOverrides &&
+              !('bcc' in original) && !original.attachments.length && !to.invalid.length && !cc.invalid.length &&
+              messages.length === to.emails.length && messages.every((m, i) =>
+                m.to === to.emails[i] && (m.cc ?? []).join(',') === (i ? '' : cc.emails.join(',')) && !('bcc' in m) &&
+                m.subject === original.subject && m.bodyText === original.body && m.bodyHtml === original.bodyHtml &&
+                !m.inReplyTo && !m.references?.length && !m.attachments.length);
+            if (!same) consume = undefined;
+          }
           if (batch && !await batch.prepare(messages)) return;
           for (const m of messages) {
             const kernelRes = await kernel.submitEmail(m);
             const { rfc822MessageId, effect_key } = kernelRes;
             const recipient = m.to;
+            if (kernelRes.rejectReason === 'INTENT_MISMATCH') conflict = true;
         submissions.push({
               ...effect_key && { effect_key },
           to: recipient,
@@ -2591,10 +2606,11 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
 
       const publicSubmissions = submissions.map(({ uploadedAttachmentBlobIds: _omit, ...rest }) => rest);
 
-          if (batch && !batch.finish()) {
-            return reply.code(202).send({
+          if (batch && !batch.finish() && !allRejected) {
+            return reply.code(conflict ? 409 : 202).send({
+              ...conflict && { code: 'INTENT_MISMATCH' },
               result: {
-                submissions: publicSubmissions, deliveryStatus: 'in_flight_unknown',
+                submissions: publicSubmissions, deliveryStatus: anyUnknown ? 'in_flight_unknown' : 'partial_rejected',
                 notice: (sourceDraft ? '保留草稿，' : '') + '请按原键人工核查，勿重发'
               }
             });
@@ -2754,7 +2770,7 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
       if (params?.draftId && !hasPartialRejection) {
             if (!batch) await store.deleteDraft(botScope, params.draftId);
             if (!batch || await consume?.()) draftIdConsumed = params.draftId;
-            else primarySub.detail += ' 草稿消费未确认，请按原键人工核查，勿重发';
+            else primarySub.detail += ' 草稿保留或消费未确认，请按原键人工核查，勿重发';
       }
 
       const deliveryStatus = hasPartialRejection
@@ -2873,6 +2889,7 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         proxiedViaBff: true,
         directCredentialsExposed: false,
         result: {
+              draftIdConsumed,
           messageId: primarySub.rfc822MessageId,
           sentMessageId: outgoingMsg.id,
           threadId: savedThreadId,
@@ -4121,7 +4138,13 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
       }
 
       // Acquire atomic BFF-wide idempotency slot (internal_idempotency_keys) with beforeStaleTakeover self-healing replay
-        const batch = await openBatch(sender, organizerEmail, action, params ?? {}, { calendar: true, legacy: effectiveIdempotencyKey }, reply);
+        const parent = params?.mode && params.mode !== 'create' && params.invitationId ?
+          await store.getCalendarInvitationById(botScope, params.invitationId) : null;
+        if (parent && !isCalendarInvitationOwnedByBot(parent, entity)) return reply.code(404).send({ code: 'NOT_FOUND' });
+        const uid = parent?.icalUid ?? params?.icalUid;
+        const calendar = uid && params?.sequence !== undefined ?
+          { uid, sequence: params.sequence, method: params.mode === 'cancel' ? 'CANCEL' : 'REQUEST', digest: providedDigest } : true;
+        const batch = await openBatch(sender, organizerEmail, action, params ?? {}, { calendar, legacy: effectiveIdempotencyKey }, reply);
         if (reply.sent) return;
       const confirmRouteKey = `POST:/api/v1/internal/bot-gateway/execute#confirm_calendar_invitation:${entity.record.id}`;
       const idempotencyBodySnapshot = {
@@ -4423,7 +4446,7 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         }
 
         // Deliver real RFC 5545/6047 multipart/alternative + text/calendar MIME emails via shared V2.16 core
-          const { finalStatus, sentCount, identityNotFoundCount, deliveryUpdates, counts } =
+          const { finalStatus, sentCount, identityNotFoundCount, deliveryUpdates, counts, conflict } =
           await deliverCalendarInvitationBatch({
               batch, createdAt: nowIso,
             kernel,
@@ -4445,6 +4468,7 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
             classifiedAttendees,
             sharedIcsContent,
           });
+          if (reply.sent) return;
 
         const updatedEntity = await store.updateCalendarInvitationDeliveryResult(
           botScope,
@@ -4454,6 +4478,7 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
             attendees: deliveryUpdates,
           },
         );
+          if (batch && !updatedEntity) throw Error('DELIVERY_UNCONFIRMED');
 
         if (sentCount === 0 && identityNotFoundCount === classifiedAttendees.length) {
           return reply.code(422).send({
@@ -4496,10 +4521,11 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           fencingEpoch: entity.fencingEpoch,
           proxiedViaBff: true,
           directCredentialsExposed: false,
+            ...conflict && { code: 'INTENT_MISMATCH' },
           result: toBotCalendarInvitationDetail(updatedEntity ?? createRes.invitation),
         };
-        await claim?.complete(200, envelope);
-        return reply.code(200).send(envelope);
+          await claim?.complete(conflict ? 409 : 200, envelope);
+          return reply.code(conflict ? 409 : 200).send(envelope);
       } finally {
         await claim?.release();
       }

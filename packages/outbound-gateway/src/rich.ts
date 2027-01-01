@@ -1,16 +1,8 @@
 import { hash as digest, randomUUID } from "node:crypto";
 import { mailbox } from "./config.js";
-import { check, key, nonempty, object } from "./protocol.js";
+import { check, hash, key, nonempty, object } from "./protocol.js";
 
-export function hash(tag: string, value: unknown) {
-  const canonical = JSON.stringify(value, (_, x) => {
-    if (typeof x === "number") check(Number.isSafeInteger(x));
-    if (!x || typeof x !== "object" || Array.isArray(x)) return x;
-    const keys = Object.keys(x).sort();
-    return Object.fromEntries(keys.map((k) => [k, x[k]]));
-  });
-  return digest("sha256", tag + "\0" + canonical);
-}
+export { hash };
 
 const header = (s: unknown): s is string => typeof s === "string" && [...s].every((c) => c >= " " && c !== "\x7f");
 const messageId = (s: unknown) => nonempty(s) && s.length <= 256 && /^[!-~]+$/.test(s) && /^[^<>@]+@[^<>@]+$/.test(s);

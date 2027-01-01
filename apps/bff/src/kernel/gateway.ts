@@ -123,6 +123,7 @@ async function live(c: Context, id: Owner, actor: string, epoch: number) {
   if (bot) {
     const b = await store.getBot(scope, bot.record.id);
     if (b?.record.status !== 'active' || b.fencingEpoch !== epoch || b.record.mailbox.toLowerCase() !== id.sender_address) return false;
+    if (await bindingPending(store, b)) return false;
     if (credential) {
       const t = await store.findBotGatewayCredentialBySha256(credential);
       if (!t || t.tenantId !== scope.tenantId || t.legalEntityId !== scope.legalEntityId || t.projectId !== scope.projectId) return false;
@@ -133,10 +134,15 @@ async function live(c: Context, id: Owner, actor: string, epoch: number) {
 }
 async function getAction(id: Owner, path: string, full = true) {
   const { status, data } = await api('/v1/outbound/actions/' + path, 'lookup', id, undefined, full ? { view: 'r2' } : {});
-  if (status !== 200) return fail(status, status === 404 ? 'NOT_FOUND' : 'UNAVAILABLE');
+  if (status !== 200) {
+    const codes: Record<number, string> = { 400: 'INVALID_REQUEST', 401: 'UNAUTHENTICATED', 404: 'NOT_FOUND', 415: 'UNSUPPORTED_MEDIA_TYPE' };
+    if (status === 403) return fail(403, (data as { code?: string })?.code === 'REVOKED' ? 'REVOKED' : 'FORBIDDEN');
+    return codes[status] ? fail(status, codes[status]!) : fail(503, 'UNAVAILABLE');
+  }
   const { action: a, recipient_summary } = full ? selected.parse(data) : { action: actionDto.parse(data), recipient_summary: null };
   if (path !== a.effect_key && path !== 'by-id/' + a.action_id) throw Error('UNAVAILABLE');
-  return { action: a, notice: recipient_summary?.message ?? '请按原键核查提交' };
+  const pending = a.state !== 'rejected' && (a.state !== 'accepted' || !recipient_summary || recipient_summary.unknown > 0);
+  return { action: a, notice: recipient_summary?.message ?? '请按原键核查提交', pending };
 }
 export async function lookupAction(bot: BotEntity, params: unknown, reply: FastifyReply) {
   const parsed = z.union([z.object({ effect_key: hex }).strict(), z.object({ action_id: uuid }).strict()]).safeParse(params);
@@ -148,24 +154,34 @@ export async function lookupAction(bot: BotEntity, params: unknown, reply: Fasti
     return reply.send({ result });
   } catch (e) {
     const status = (e as { statusCode?: number }).statusCode ?? 503;
-    return reply.code(status).send({ code: status === 404 ? 'NOT_FOUND' : status === 403 ? 'FORBIDDEN' : 'UNAVAILABLE' });
+    const allowed = ['INVALID_REQUEST', 'UNAUTHENTICATED', 'FORBIDDEN', 'REVOKED', 'NOT_FOUND', 'UNSUPPORTED_MEDIA_TYPE'];
+    return reply.code(status).send({ code: e instanceof Error && allowed.includes(e.message) ? e.message : 'UNAVAILABLE' });
   }
 }
 
-function payload(m: Mail, effect_key: string) {
-  const part = m.calendarPart, files = 'attachments' in m ? m.attachments : [];
+function parts(m: KernelSubmitEmailRequest) {
+  const files = m.attachments;
   const blobs = files.map(f => {
-    const bytes = 'attachmentBlobs' in m && m.attachmentBlobs?.[f.id];
+    const bytes = m.attachmentBlobs?.[f.id];
     if (!bytes || !bytes.length) return fail(400, 'MISSING_BYTES');
     return Buffer.from(bytes).toString('base64');
   });
+  const attachments = files.map(f => Object.freeze({
+    id: f.id, name: f.name, content_type: f.contentType, size_bytes: f.sizeBytes, sha256: f.sha256
+  }));
+  return { blobs: Object.freeze(blobs), attachments: Object.freeze(attachments) };
+}
+
+function payload(m: Mail, effect_key: string, shared: ReturnType<typeof parts> | undefined) {
+  const part = m.calendarPart;
+  const { attachments, blobs } = shared ?? { attachments: [], blobs: [] };
   const bare = (s: string) => s.replace(/^<|>$/g, '');
   const mail = m as KernelSubmitEmailRequest;
   const intent = {
     sender: m.mailboxAddress.toLowerCase(), from_display: m.fromDisplay, to_display: 'toDisplay' in m ? m.toDisplay ?? '' : '',
     to: [m.to.trim().toLowerCase()], cc: (mail.cc ?? []).map(x => x.trim().toLowerCase()), bcc: [], subject: m.subject,
     body_text: m.bodyText, body_html: m.bodyHtml ?? null, in_reply_to: mail.inReplyTo ? bare(mail.inReplyTo) : null, references: (mail.references ?? []).map(bare),
-    attachments: files.map(f => ({ id: f.id, name: f.name, content_type: f.contentType, size_bytes: f.sizeBytes, sha256: f.sha256 })),
+    attachments,
     imip: part ? {
       method: part.method, filename: 'invite.ics', ics: part.icsContent, uid: /^UID:(.+)$/m.exec(part.icsContent.replace(/\r\n[ \t]/g, ''))?.[1],
       sequence: Number(/^SEQUENCE:(\d+)/m.exec(part.icsContent)?.[1])
@@ -174,10 +190,13 @@ function payload(m: Mail, effect_key: string) {
   return { effect_key, intent_sha256: hash('TL-INTENT/v2', intent), intent, blobs };
 }
 export type Batch = Awaited<ReturnType<typeof openBatch>>;
-type Keys = { effect?: string; legacy?: string | null; draft?: string; web?: string; calendar?: boolean };
+type CalendarKey = { uid: string; sequence: number; method: string; digest: string };
+type Keys = { effect?: string; legacy?: string | null; draft?: string; web?: string; calendar?: true | CalendarKey };
 export async function openBatch(c: Context, from: string, action: string, raw: object, keys: Keys, reply: FastifyReply) {
   const { store, scope, bot, user } = c;
   if (!mode.has(store) || store.backend !== 'postgres') return keys.effect ? fail(503, 'UNAVAILABLE') : undefined;
+  if (!(store instanceof PgBffStore)) return fail(503, 'UNAVAILABLE');
+  const pg = store;
   const human = user ? 'principal:' + user.principal_id : '';
   const id = owner(scope, bot ? 'bot:' + bot.record.id : human, from);
   const actor = human || id.caller_subject;
@@ -193,31 +212,58 @@ export async function openBatch(c: Context, from: string, action: string, raw: o
   if (keys.draft && !keys.web) aliases.push(d('alias', ['draft', keys.draft]));
   const previous = keys.legacy ? d('bot', keys.legacy) : keys.draft ? d('draft', keys.draft) : nonce();
   let root = keys.calendar ? '' : keys.web ? d('web', keys.web) : keys.effect ?? previous;
-  const slots = () => [...aliases.sort(), ...(root ? [root] : [])].map(k => 'ogw:' + k);
-  async function existing() {
-    for (const key of slots()) {
-      const row = await store.getInternalIdempotencyKey(scope, key);
-      if (!row) continue;
-      const saved = row.responseJson as RecordData;
-      if (row.routeKey !== 'ogw/v2' || row.statusCode !== 202 || !saved?.entries?.length) return fail(409, 'UNCONFIRMED');
-      if (saved?.source !== 'ogw' || hash('owner', saved.owner) !== hash('owner', id) || saved.actor !== actor) return fail(404, 'NOT_FOUND');
-      if (row.requestHash !== requestHash || saved.action !== action || (root && saved.root !== root)) return fail(409, 'INTENT_MISMATCH');
-      const submissions = await Promise.all(saved.entries.map(async ({ effect_key }) => {
-        try {
-          const { action, notice: detail } = await getAction(id, effect_key);
-          return { ...action, detail };
-        } catch { return { effect_key, state: 'in_flight_unknown' } }
-      }));
-      const settled = submissions.every(a => a.state === 'accepted');
-      reply.code(settled ? 200 : 202).send({
-        result: { effect_key: saved.root, submissions, first: false, notice },
-        actions: [], createdThreads: [], blocked: true, message: notice
-      });
-      return true;
+  let preview = '';
+  function freeze({ uid, sequence, method, digest }: CalendarKey) {
+    const next = d('ics', [uid, sequence, method]);
+    const alias = d('preview', [uid, sequence, digest.toLowerCase()]);
+    if (root && (root !== next || preview !== alias)) return fail(409, 'INTENT_MISMATCH');
+    root = next;
+    preview = alias;
+  }
+  if (keys.calendar && keys.calendar !== true) freeze(keys.calendar);
+  const child = (i: number) => i ? hash('TL-CHILD/v2', [root, i]) : root;
+  const slots = () => [...[...aliases, preview].filter(Boolean).sort(), root].filter(Boolean).map(k => 'ogw:' + k);
+  async function existing(own?: RecordData) {
+    const names = slots();
+    const rows = await pg.outboundSlots(scope, names);
+    if (!rows.length) return own ? fail(409, 'UNCONFIRMED') : false;
+    for (const row of rows) {
+      const r = row.responseJson as RecordData;
+      if (row.routeKey !== 'ogw/v2' || row.statusCode !== 202 || r?.source !== 'ogw' || !hex.safeParse(r.root).success) return fail(409, 'UNCONFIRMED');
+      if (!r.owner || hash('owner', r.owner) !== hash('owner', id) || r.actor !== actor) return fail(404, 'NOT_FOUND');
+      if (row.requestHash !== requestHash || r.action !== action || (root && r.root !== root)) return fail(409, 'INTENT_MISMATCH');
+      root = r.root;
     }
-    return false;
+    const saved = rows.find(r => r.idempotencyKey === 'ogw:' + root)?.responseJson as RecordData | undefined;
+    if (!saved || !hex.safeParse(saved.nonce).success || !Array.isArray(saved.entries) || !saved.entries.length ||
+      saved.entries.length > (keys.calendar ? 50 : 20) || saved.entries.some((e, i) => e?.effect_key !== child(i) || !hex.safeParse(e.intent_sha256).success) ||
+      (preview && !rows.some(r => r.idempotencyKey === 'ogw:' + preview))) return fail(409, 'UNCONFIRMED');
+    const plan = hash('plan', saved);
+    if (rows.some(r => hash('plan', r.responseJson) !== plan)) return fail(409, 'UNCONFIRMED');
+    if (own) {
+      if (hash('plan', own) !== plan || names.some(name => !rows.some(r => r.idempotencyKey === name))) return fail(409, 'UNCONFIRMED');
+      return false;
+    }
+    let pendingCount = 0;
+    const submissions = await Promise.all(saved.entries.map(async ({ effect_key }) => {
+      try {
+        const { action, notice: detail, pending } = await getAction(id, effect_key);
+        if (pending) pendingCount++;
+        return { ...action, detail };
+      } catch {
+        pendingCount++;
+        return { effect_key, state: 'in_flight_unknown' };
+      }
+    }));
+    const settled = !pendingCount && submissions.every(a => a.state === 'accepted');
+    reply.code(settled ? 200 : 202).send({
+      result: { effect_key: saved.root, submissions, first: false, notice, ...keys.calendar && { pendingCount } },
+      actions: [], createdThreads: [], blocked: true, message: notice
+    });
+    return true;
   }
   if (await existing()) return;
+  if (bot && !enforced(store) && await bindingPending(store, bot)) return fail(503, 'UNAVAILABLE');
   if (!enforced(store)) return keys.effect ? fail(503, 'UNAVAILABLE') : undefined;
   let remaining = -1, invalid = false;
   return {
@@ -227,26 +273,27 @@ export async function openBatch(c: Context, from: string, action: string, raw: o
       return complete;
     },
     async calendar(uid: string, sequence: number, method: string, digest: string) {
-      root = d('ics', [uid, sequence, method]);
-      aliases.push(d('preview', [uid, sequence, digest]));
+      freeze({ uid, sequence, method, digest });
       return existing();
     },
     // Reserve all aliases before the root. A partial reservation is never taken over.
     async prepare(messages: Mail[]) {
       if (!root || !messages.length || !await live(c, id, actor, epoch)) return fail(403, 'REVOKED');
-      const packets = messages.map((m, i) => payload(m, i ? hash('TL-CHILD/v2', [root, i]) : root));
+      const first = messages[0]!;
+      const files = 'attachments' in first ? parts(first) : undefined;
+      const packets = messages.map((m, i) => {
+        if (('attachments' in m) !== ('attachments' in first)) return fail(409, 'INTENT_MISMATCH');
+        if ('attachments' in first && 'attachments' in m && (first.attachments.length || m.attachments.length) &&
+          (m.attachments !== first.attachments || m.attachmentBlobs !== first.attachmentBlobs)) return fail(409, 'INTENT_MISMATCH');
+        return payload(m, child(i), files);
+      });
       if (packets.some(q => q.intent.sender !== id.sender_address)) return fail(403, 'FORBIDDEN');
       const entries = packets.map(({ effect_key, intent_sha256 }) => ({ effect_key, intent_sha256 }));
       if (new Set(entries.map(e => e.effect_key)).size !== messages.length) return fail(409, 'INTENT_MISMATCH');
       const responseJson = { source: 'ogw', owner: id, actor, action, root, entries, nonce: nonce() };
-      for (const idempotencyKey of slots()) {
-        const result = await store.saveInternalIdempotencyKey({ ...scope, idempotencyKey, routeKey: 'ogw/v2', requestHash, statusCode: 202, responseJson });
-        const row = await store.getInternalIdempotencyKey(scope, idempotencyKey);
-        if (!result.inserted || (row?.responseJson as RecordData)?.nonce !== responseJson.nonce) {
-          if (!await existing()) return fail(409, 'UNCONFIRMED');
-          return false;
-        }
-      }
+      const won = await pg.reserveOutbound(scope, slots(), requestHash, responseJson);
+      if (await existing(won ? responseJson : undefined)) return false;
+      if (!won) return fail(409, 'UNCONFIRMED');
       remaining = entries.length;
       let next = 0;
       messages.forEach((m, i) => {
@@ -257,8 +304,8 @@ export async function openBatch(c: Context, from: string, action: string, raw: o
           if (next !== i) invalid = true;
           if (invalid) return { ...result, outcome: 'in_flight_unknown', detail: result.detail + ' NOT_ATTEMPTED' };
           next = -1;
-          if (!await live(c, id, actor, epoch)) return { ...result, outcome: 'rejected', detail: key + ' REVOKED' };
           try {
+            if (!await live(c, id, actor, epoch)) return { ...result, outcome: 'rejected', detail: key + ' REVOKED' };
             const { status, data } = await api('/v2/outbound/send', 'send', id, packets[i], { ...entry, view: 'r2' });
             if (status !== 200 && status !== 202) {
               const { code, message } = z.object({ code: z.string(), message: z.string(), retryable: z.literal(false) }).strict().parse(data);
@@ -267,6 +314,7 @@ export async function openBatch(c: Context, from: string, action: string, raw: o
                 NOT_FOUND: 404, INTENT_MISMATCH: 409, UNSUPPORTED_MEDIA_TYPE: 415, PREP_FAILED: 502, GUARD_FAILED: 503
               };
               if (code !== message || expected[code] !== status) throw Error();
+              if (status === 409) return { ...result, outcome: 'in_flight_unknown', rejectReason: code, detail: result.detail + ' ' + code };
               return { ...result, outcome: 'rejected', detail: result.detail + ' ' + code };
             }
             const r = receipt.parse(data);
@@ -275,16 +323,16 @@ export async function openBatch(c: Context, from: string, action: string, raw: o
             if (status === 200 && r.first && r.action.state === 'accepted' && r.jmap_submission_id) {
               if (Object.keys(r.uploaded_blob_ids).length !== packets[i].intent.attachments.length ||
                 packets[i].intent.attachments.some(f => !Object.hasOwn(r.uploaded_blob_ids, f.id))) throw Error();
+              const submitted = { ...result, stalwartSubmissionId: r.jmap_submission_id, uploadedAttachmentBlobIds: r.uploaded_blob_ids };
               const v = r.recipient_summary, intent = packets[i].intent;
               if (!v || v.n !== intent.to.length + intent.cc.length + intent.bcc.length || r.action.error_code) throw Error();
               if (!v.unknown) next = i + 1;
               if (v.result !== 'all_accepted') return {
-                ...result, outcome: 'in_flight_unknown',
+                ...submitted, outcome: 'in_flight_unknown',
                 rejectReason: v.unknown ? undefined : 'delivery_failed', detail: result.detail + ' ' + v.message
               };
               remaining--;
-              result.detail = key + ' ' + r.action.action_id + ' ' + v.message;
-              return { ...result, outcome: 'accepted', stalwartSubmissionId: r.jmap_submission_id, uploadedAttachmentBlobIds: r.uploaded_blob_ids };
+              return { ...submitted, outcome: 'accepted', detail: key + ' ' + r.action.action_id + ' ' + v.message };
             }
           } catch { /* no automatic retry */ }
           return { ...result, outcome: 'in_flight_unknown' };
@@ -295,14 +343,42 @@ export async function openBatch(c: Context, from: string, action: string, raw: o
   };
 }
 
-export async function registerBox(bot: BotEntity, publish?: Publisher, secret?: string) {
+export function bindingGuard(bot: BotEntity) {
+  const id = owner(bot, 'bot:' + bot.record.id, bot.record.mailbox);
+  const idempotencyKey = 'ogw:binding:' + hash('TL-CALLER/v2', id.caller_subject);
+  const requestHash = hash('TL-APPROVAL/v2', [id, bot.stalwartAccountId, bot.fencingEpoch]);
+  return { idempotencyKey, requestHash };
+}
+async function bindingPending(store: BffStore, bot: BotEntity) {
+  const guard = bindingGuard(bot);
+  const row = await store.getInternalIdempotencyKey(bot, guard.idempotencyKey);
+  if (!row) return false;
+  if (row.routeKey !== 'ogw/bind' || row.requestHash !== guard.requestHash || row.statusCode !== 200) return true;
+  const fixed = await store.getInternalIdempotencyKey(bot, guard.idempotencyKey + ':config');
+  return fixed?.routeKey !== 'ogw/bind' || fixed.statusCode !== 202 || !hex.safeParse(fixed.requestHash).success ||
+    (row.responseJson as { bind_sha256?: string })?.bind_sha256 !== fixed.requestHash;
+}
+export async function registerBox(store: BffStore, bot: BotEntity, publish?: Publisher, secret?: string) {
   if (!publish) return fail(503, 'UNAVAILABLE');
+  const guard = bindingGuard(bot);
+  const prior = await store.getInternalIdempotencyKey(bot, guard.idempotencyKey);
+  if (prior?.routeKey !== 'ogw/bind' || prior.statusCode !== 0 || prior.requestHash !== guard.requestHash) return fail(409, 'BINDING_CONFLICT');
   const id = owner(bot, 'bot:' + bot.record.id, bot.record.mailbox);
   const credential_ref = hash('TL-BOX/v2', [id.space_key, id.caller_subject, id.sender_address]);
-  const { account_id, identity_id, policy_id } = await publish(id, secret);
+  const { account_id, identity_id, policy_id } = await publish(id, secret).catch(() => fail(503, 'UNAVAILABLE'));
   const body = { ...id, credential_ref, account_id, identity_id, policy_id };
-  const result = await api('/v2/outbound/bindings', 'bind', id, body, { bind_sha256: hash('TL-BIND/v2', body) });
-  if (![201, 200].includes(result.status) || !(result.data as { bound: boolean }).bound) return fail(503, 'UNAVAILABLE');
+  const bind_sha256 = hash('TL-BIND/v2', body);
+  const pin = guard.idempotencyKey + ':config';
+  await store.saveInternalIdempotencyKey({ ...bot, idempotencyKey: pin, requestHash: bind_sha256, routeKey: 'ogw/bind', statusCode: 202, responseJson: {} });
+  const fixed = await store.getInternalIdempotencyKey(bot, pin);
+  if (fixed?.routeKey !== 'ogw/bind' || fixed.statusCode !== 202 || fixed.requestHash !== bind_sha256) return fail(409, 'BINDING_CONFLICT');
+  const result = await api('/v2/outbound/bindings', 'bind', id, body, { bind_sha256 }).catch(() => fail(503, 'UNAVAILABLE'));
+  if (![201, 200].includes(result.status) || !z.object({ bound: z.literal(true) }).strict().safeParse(result.data).success) return fail(503, 'UNAVAILABLE');
+  const current = await store.getBot(bot, bot.record.id);
+  if (current?.record.status !== 'active' || bindingGuard(current).requestHash !== guard.requestHash) return fail(403, 'REVOKED');
+  await store.completeInternalIdempotencyKey({ scope: bot, ...guard, routeKey: 'ogw/bind', statusCode: 200, responseJson: { bind_sha256 } });
+  const verified = await store.getInternalIdempotencyKey(bot, guard.idempotencyKey);
+  if (!verified || await bindingPending(store, bot)) return fail(503, 'UNAVAILABLE');
 }
 export async function revokeSubject(scope: IsolationScope, caller_subject: string, mailbox: string) {
   try {

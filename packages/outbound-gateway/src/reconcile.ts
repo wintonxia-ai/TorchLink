@@ -4,7 +4,7 @@ import { evidence, getLimit } from "./jmap.js";
 import { cas, duplicate, read, write } from "./ledger.js";
 import { type Action, dto } from "./lookup.js";
 import { prove } from "./proof.js";
-import { Fault } from "./protocol.js";
+import { check, Fault } from "./protocol.js";
 
 type Reason = "NO_PROOF" | "CONFLICT" | "LOOKUP_FAILED";
 
@@ -17,10 +17,18 @@ export async function reconcile(config: Config, db: Pool, p: Principal, key: str
   });
   if (a.state === "accepted") return { status: 200, body: dto(a) };
   if (a.state !== "reconcile_pending") throw new Fault("NOT_RECONCILABLE");
+  const end = performance.now() + 5000;
   const signal = AbortSignal.timeout(5000);
-  if (p.slot) p.box.auth = p.slot();
-  const proof = await prove(p.box, a, getLimit(p.box) || 1, (method, args) =>
-    evidence(config, p.box, method, args, signal),
+  const proof = await prove(
+    p.box,
+    a,
+    getLimit(p.box) || 1,
+    (method, args) => {
+      if (p.slot && !p.box.auth) p.box.auth = p.slot();
+      check(performance.now() < end);
+      return evidence(config, p.box, method, args, signal);
+    },
+    end,
   );
   const unresolved = (reason: Reason) => {
     if (reason === "CONFLICT") console.error("PROOF_CONFLICT");

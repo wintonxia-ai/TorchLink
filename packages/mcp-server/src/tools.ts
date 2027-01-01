@@ -2129,8 +2129,15 @@ export async function dispatchToolCall(
         try {
           const { result } = await client.execute('lookup_action', args);
           if (!result) return bad('UNAVAILABLE');
-          return { structuredContent: result, content: [{ type: 'text', text: JSON.stringify(result) }] };
-        } catch (e) { return bad(e instanceof GatewayHttpError && e.errorCode || 'UNAVAILABLE') }
+          return { isError: false, structuredContent: result, content: [{ type: 'text', text: JSON.stringify(result) }] };
+        } catch (e) {
+          if (!(e instanceof GatewayHttpError)) return bad('UNAVAILABLE');
+          const codes: Record<number, string> = {
+            400: 'INVALID_REQUEST', 401: 'UNAUTHENTICATED', 403: e.errorCode === 'REVOKED' ? 'REVOKED' : 'FORBIDDEN',
+            404: 'NOT_FOUND', 415: 'UNSUPPORTED_MEDIA_TYPE', 422: 'INVALID_REQUEST'
+          };
+          return bad(codes[e.statusCode] ?? 'UNAVAILABLE');
+        }
       }
       case 'torchlink_send_email': {
         const effect_key = args.effect_key;
