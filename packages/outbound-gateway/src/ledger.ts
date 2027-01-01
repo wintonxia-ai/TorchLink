@@ -1,0 +1,166 @@
+import type { Pool, PoolClient } from "pg";
+import type { Principal } from "./config.js";
+import { transaction } from "./database.js";
+import { type Action, binding, columns, find, owner } from "./lookup.js";
+import { check, Fault, type Intent } from "./protocol.js";
+
+export function write<T>(db: Pool, fn: (c: PoolClient) => Promise<T>) {
+  return transaction(db, false, fn);
+}
+
+export function read(c: PoolClient, p: Principal, key: string) {
+  return find(c, p, { column: "effect_key", value: key });
+}
+
+export function duplicate(e: unknown) {
+  return e instanceof Error && "code" in e && e.code === "23505";
+}
+
+async function audit(c: PoolClient, p: Principal, a: Action, event: string) {
+  await c.query(
+    `insert into tl_ogw.audit_events(actor_subject,event_type,action_id,state_version,reason)
+    values($1,$2,$3,$4,$5)`,
+    [p.sub, event, a.action_id, a.state_version, a.error_code],
+  );
+}
+
+type Change = {
+  state: Action["state"];
+  event: string;
+  reason?: Action["error_code"];
+  email?: string;
+  submission?: string;
+};
+export async function cas(c: PoolClient, p: Principal, old: Action, change: Change) {
+  const { rows } = await c.query<Action>(
+    `update tl_ogw.outbound_actions set
+    state=$9,state_version=state_version+1,updated_at=clock_timestamp(),error_code=$10,
+    claimed_at=case when $9='claimed' then clock_timestamp() else claimed_at end,
+    jmap_email_id=$11,jmap_submission_id=$12
+    where ${owner} and effect_key=$5 and action_id=$6 and state=$7 and state_version=$8
+    returning ${columns}`,
+    [
+      ...binding(p),
+      old.effect_key,
+      old.action_id,
+      old.state,
+      old.state_version,
+      change.state,
+      change.reason,
+      change.email,
+      change.submission,
+    ],
+  );
+  if (!rows.length) return { won: false, action: await read(c, p, old.effect_key) };
+  await audit(c, p, rows[0], change.event);
+  return { won: true, action: rows[0] };
+}
+
+export function reject(c: PoolClient, p: Principal, a: Action, reason: "PREP_FAILED" | "GUARD_FAILED" | "REVOKED") {
+  return cas(c, p, a, { state: "rejected", event: "rejected", reason });
+}
+
+export async function revoked(c: PoolClient, p: Principal) {
+  const result = await c.query(
+    `select 1 from tl_ogw.revocations where
+    (target_kind='sender_address' and target_value=$1) or
+    (target_kind='caller_subject' and target_value=$2)`,
+    [p.box.sender_address, p.caller_subject],
+  );
+  return !!result.rowCount;
+}
+
+export async function register(db: Pool, p: Principal, i: Intent) {
+  const replay = (action: Action) => {
+    check(action.intent_sha256.toString("hex") === i.intent_sha256, "INTENT_MISMATCH");
+    return { won: false, action };
+  };
+  try {
+    return await write(db, async (c) => {
+      const result = await c.query<Action>(
+        `insert into tl_ogw.outbound_actions
+        (caller_subject,sender_address,account_id,identity_id,effect_key,recipient,intent_sha256)
+        values($1,$2,$3,$4,$5,$6,decode($7,'hex')) on conflict(effect_key) do nothing returning ${columns}`,
+        [...binding(p), i.effect_key, i.recipient, i.intent_sha256],
+      );
+      if (!result.rowCount) return replay(await read(c, p, i.effect_key));
+      const action = result.rows[0];
+      await audit(c, p, action, "registered");
+      if (await revoked(c, p)) return { won: false, action: (await reject(c, p, action, "REVOKED")).action };
+      return { won: true, action };
+    });
+  } catch (e) {
+    if (!duplicate(e)) throw e;
+    console.error("REGISTRATION_CONFLICT");
+    try {
+      return replay(await write(db, (c) => read(c, p, i.effect_key)));
+    } catch (err) {
+      if (err instanceof Fault && err.code === "NOT_FOUND") throw new Fault("UNAVAILABLE");
+      throw err;
+    }
+  }
+}
+
+const blocks = new Map<string, number>();
+const active = new Set<{ p: Principal; stop: AbortController }>();
+
+// Retain the cancellation on this invocation even if V later fails and its counter clears.
+export function watch(p: Principal) {
+  const entry = { p, stop: new AbortController() };
+  active.add(entry);
+  if (blocked(p)) entry.stop.abort();
+  return { signal: entry.stop.signal, release: () => active.delete(entry) };
+}
+export function blocked(p: Principal) {
+  return blocks.has(`sender_address:${p.box.sender_address}`) || blocks.has(`caller_subject:${p.caller_subject}`);
+}
+
+export async function revoke(db: Pool, p: Principal, kind: string, value: string) {
+  const id = `${kind}:${value}`;
+  blocks.set(id, (blocks.get(id) ?? 0) + 1);
+  for (const { p: subject, stop } of active) {
+    if (blocked(subject)) stop.abort();
+  }
+  let known = false;
+  try {
+    const result = await write(db, async (c) => {
+      const saved = await c.query(
+        `insert into tl_ogw.revocations(target_kind,target_value) values($1,$2)
+        on conflict(target_kind,target_value) do nothing returning revoked_at,revocation_epoch`,
+        [kind, value],
+      );
+      const row =
+        saved.rows[0] ??
+        (
+          await c.query(
+            `select revoked_at,revocation_epoch from tl_ogw.revocations
+        where target_kind=$1 and target_value=$2`,
+            [kind, value],
+          )
+        ).rows[0];
+      if (saved.rowCount)
+        await c.query(
+          `insert into tl_ogw.audit_events(actor_subject,event_type,revocation_epoch)
+        values($1,'revoked',$2)`,
+          [p.sub, row.revocation_epoch],
+        );
+      return { status: saved.rowCount ? 201 : 200, body: { [kind]: value, ...row } };
+    });
+    known = true;
+    return result;
+  } catch {
+    try {
+      await write(db, (c) =>
+        c.query("select 1 from tl_ogw.revocations where target_kind=$1 and target_value=$2", [kind, value]),
+      );
+      known = true;
+    } catch {
+      console.error("REVOCATION_UNRESOLVED");
+    }
+    throw new Fault("UNAVAILABLE");
+  } finally {
+    const count = blocks.get(id) ?? 1;
+    if (known && count === 1) blocks.delete(id);
+    else if (known) blocks.set(id, count - 1);
+  }
+}
