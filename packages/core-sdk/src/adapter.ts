@@ -85,6 +85,14 @@ export interface ExternalPreviewQuery {
   weekStart?: string;
 }
 
+export interface InboundWebhookState {
+  etag: string;
+  masked: string | null;
+  enabled: boolean;
+  lastStatus: number | null;
+  lastErrorCategory: string | null;
+}
+
 /**
  * 11 项标准 DataAdapter / BFF REST 契约
  * mock-adapter 与 http-adapter 100% 同签名实现；严禁包含任何测试/故障注入参数
@@ -209,6 +217,14 @@ export interface DataAdapter {
     botId: string,
     options?: { label?: string; expiresInDays?: number },
   ): Promise<IssueBotGatewayTokenResult>;
+
+  inboundWebhook?(
+    botId: string,
+    method: 'GET' | 'PUT' | 'POST' | 'PATCH' | 'DELETE',
+    signal: AbortSignal,
+    etag?: string,
+    url?: string,
+  ): Promise<InboundWebhookState>;
 
   // 20. V2.15: Lightweight Single-Message Reference & Attachment Content URL Helper
   getMailMessageRef?(

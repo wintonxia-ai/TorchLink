@@ -76,7 +76,9 @@ async function main(): Promise<void> {
   // V2.15: Strict fail-closed startup validation for attachment download size & rate limit config
   const attachmentDownloadConfig = parseAttachmentDownloadConfigFromEnv(process.env);
   // V2.23: Strict fail-closed startup validation for per-mailbox outbound inbound-mail webhooks
-  const inboundMailWebhookConfig = parseInboundMailWebhookConfigFromEnv(process.env);
+  const inboundMailWebhookConfig = /^(1|true)$/i.test(process.env.BFF_W25_ENABLED ?? '')
+    ? undefined
+    : parseInboundMailWebhookConfigFromEnv(process.env);
 
   const { app } = await createBffServer({
     store,

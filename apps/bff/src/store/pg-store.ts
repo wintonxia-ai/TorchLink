@@ -100,12 +100,22 @@ export interface PgPoolLike {
 export class PgBffStore implements BffStore {
   readonly backend = 'postgres' as const;
   private readonly pool: PgPoolLike;
+  readonly notificationPool?: () => Pool;
 
   constructor(connectionStringOrPool: string | PgPoolLike) {
     this.pool =
       typeof connectionStringOrPool === 'string'
         ? new Pool({ connectionString: connectionStringOrPool })
         : connectionStringOrPool;
+    if (typeof connectionStringOrPool === 'string') {
+      this.notificationPool = () => new Pool({
+        connectionString: connectionStringOrPool,
+        max: 2,
+        connectionTimeoutMillis: 150,
+        statement_timeout: 150,
+        lock_timeout: 50,
+      });
+    }
   }
 
   async close(): Promise<void> {
@@ -2734,9 +2744,11 @@ export class PgBffStore implements BffStore {
         WHERE lower(b.mailbox_address) = ANY($1::text[])`,
       [normalizedCandidates],
     );
+    const epochs = new Map<string, string>();
     const botByMailbox = new Map<string, BotEntity>();
     for (const row of botsRes.rows) {
       const bot = mapBotRow(row);
+      epochs.set(bot.record.id, String(row.fencing_epoch));
       botByMailbox.set(bot.record.mailbox.trim().toLowerCase(), bot);
     }
 
@@ -2765,6 +2777,7 @@ export class PgBffStore implements BffStore {
           },
           recipientMailbox: bot.record.mailbox.trim().toLowerCase(),
           mailboxId: `mbx_${bot.record.id}`,
+          recipientEpoch: epochs.get(bot.record.id),
           bot,
           botDisabledOrRevoked: bot.record.status !== 'active',
         });
@@ -2880,6 +2893,7 @@ export class PgBffStore implements BffStore {
 
       const message = buildInboundMailMessage(input);
       const mergedIntoExistingThread = Boolean(matchedThread);
+      const originalBotId = matchedThread?.botId;
       const finalThread = matchedThread
         ? applyInboundMessageToExistingThread(matchedThread, message, input)
         : createNewInboundThread(message, input);
@@ -2961,7 +2975,7 @@ export class PgBffStore implements BffStore {
         throw new Error('无权跨租户、跨法人或跨项目写入入站邮件会话');
       }
 
-      await client.query(
+      const inserted = await client.query(
         `INSERT INTO mail_messages (
            message_id, thread_id, tenant_id, legal_entity_id, project_id,
            rfc822_message_id, outgoing, sender_display, sender_email, sender_bot_id,
@@ -2991,8 +3005,11 @@ export class PgBffStore implements BffStore {
         ],
       );
 
-      await client.query('COMMIT');
+      const commit = await client.query('COMMIT');
       return {
+        ...(inserted?.rowCount === 1 && commit && 'command' in commit && commit.command === 'COMMIT'
+          ? { committedBotId: matchedThread ? originalBotId : finalThread.botId }
+          : {}),
         thread: structuredClone(finalThread),
         message: structuredClone(message),
         mergedIntoExistingThread,

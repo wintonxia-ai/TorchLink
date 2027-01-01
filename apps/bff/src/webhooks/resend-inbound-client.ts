@@ -90,6 +90,13 @@ export class ResendAttachmentDownloadError extends Error {
 }
 
 export interface ParsedInboundEmail {
+  original?: {
+    id: unknown;
+    created: unknown;
+    from: string;
+    returnPath: unknown;
+    excluded: boolean;
+  };
   emailId: string;
   fromName: string;
   fromEmail: string;
@@ -725,6 +732,13 @@ export class ResendInboundClient {
     return Boolean(resolveResendApiKey({ apiKey: this.apiKey, apiKeyFile: this.apiKeyFile }));
   }
 
+  canNotify(): boolean {
+    const fixed = this.baseUrl === DEFAULT_RESEND_BASE_URL;
+    const local = this.allowUnsafeLoopbackForTest && process.env.NODE_ENV === 'test' &&
+      /^http:\/\/127\.0\.0\.1:\d+$/.test(this.baseUrl);
+    return (fixed || local) && this.hasConfiguredApiKey();
+  }
+
   /**
    * Aborts all in-flight upstream API / attachment download requests cleanly on server shutdown.
    */
@@ -878,6 +892,15 @@ export class ResendInboundClient {
       const attachments = parseAttachmentsMetadata(resolvedEmailId, payload.attachments);
 
       return {
+        original: {
+          id: payload.id,
+          created: payload.created_at,
+          from: rawFrom,
+          excluded: Object.keys(headersMap).some(key =>
+            /^(x-(auto|loop|failed-recipients|torchlink|internal|system)|resent-|feedback-id)/i.test(key),
+          ),
+          returnPath: payload.return_path,
+        },
         emailId: resolvedEmailId,
         fromName,
         fromEmail,

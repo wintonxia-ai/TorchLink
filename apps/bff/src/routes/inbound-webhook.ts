@@ -1,4 +1,9 @@
 import type { FastifyInstance } from 'fastify';
+import { hash } from '../crypto/inbound-url';
+import { isValidResendProviderId } from '../utils/attachment-security';
+import { extractStrictSingleRfc5322Email as address } from '../utils/inbound-verification';
+import { validateAndNormalizeRfcMessageId } from '../utils/mail-header-security';
+import type { BotInbound } from '../webhooks/bot-inbound';
 import type { BffStore, IsolationScope, ResolvedInboundRecipient } from '../store/types';
 import type { DnsLookupFn, InboundMailWebhookDispatcher } from '../webhooks/inbound-mail-notifier';
 import {
@@ -28,6 +33,7 @@ export interface InboundWebhookRouteDeps {
   store: BffStore;
   config?: InboundWebhookConfig;
   resendInboundClient?: ResendInboundClient;
+  notifications?: BotInbound;
   inboundMailNotifier?: InboundMailWebhookDispatcher;
 }
 
@@ -339,6 +345,60 @@ export async function registerInboundWebhookRoutes(
             attachments: email.attachments,
             authSummary,
           });
+
+          if (deps.notifications && result.committedBotId && matchedRecipients.length === 1) {
+            try {
+              const bot = target.bot?.record;
+              const original = email.original;
+              const { thread, message, matchStrategy } = result;
+              const h = email.rawHeaders;
+              const signed = Array.isArray(data?.to) ? data.to : [data?.to];
+              const single = (v: unknown) => typeof v === 'string' && v.length <= 512 && address(v);
+              const from = single(original?.from);
+              const mailbox = target.recipientMailbox;
+              const { tenantId, legalEntityId, projectId } = target.scope;
+              if (
+                envelope.type === 'email.received' && data?.email_id === providerEmailId &&
+                isValidResendProviderId(providerEmailId) && original?.id === providerEmailId &&
+                bot?.status === 'active' && target.kind === 'bot' && !target.botDisabledOrRevoked &&
+                target.recipientEpoch && result.committedBotId === bot.id && thread.botId === bot.id &&
+                mailbox === bot.mailbox.trim().toLowerCase() && target.mailboxId === `mbx_${bot.id}` &&
+                signed.length && signed.length <= 64 && signed.every(value => single(value) === mailbox) &&
+                from && from === email.fromEmail && from !== mailbox &&
+                from.split('@')[1] !== mailbox.split('@')[1] &&
+                from.split('@')[1] !== process.env.OGW_MESSAGE_ID_DOMAIN?.toLowerCase() &&
+                (data.from === undefined || single(data.from) === from) &&
+                (!('from' in h) || single(h.from) === from) &&
+                !/^(mailer-daemon|postmaster|no-?reply|bounce|system)([+.-]|@)/i.test(from) &&
+                ![original.returnPath, h['return-path']].some(v => v !== undefined && !single(v)) &&
+                !original.excluded && (email.rfcMessageId?.length ?? 0) <= 258 &&
+                ['message-id', 'auto-submitted', 'content-type', 'precedence'].every(
+                  name => (h[name]?.length ?? 0) <= 4096,
+                ) &&
+                !/report|delivery-status|disposition-notification/i.test(h['content-type'] ?? '') &&
+                !/auto|bulk|junk|list/i.test(h.precedence ?? '') &&
+                (!('auto-submitted' in h) || /^no$/i.test(h['auto-submitted'])) &&
+                (!email.rfcMessageId || validateAndNormalizeRfcMessageId(email.rfcMessageId)) &&
+                (!h['message-id'] || validateAndNormalizeRfcMessageId(h['message-id']) ===
+                  validateAndNormalizeRfcMessageId(email.rfcMessageId))
+              ) {
+                const times = [original.created, envelope.created_at];
+                if ('created_at' in data) times.push(data.created_at);
+                deps.notifications.tryOffer({
+                  key: [tenantId, legalEntityId, projectId, bot.id],
+                  epoch: target.recipientEpoch,
+                  mailbox: hash(mailbox),
+                  fresh: matchStrategy === 'new_thread',
+                  threadId: thread.id,
+                  messageId: message.id,
+                  provider: providerEmailId,
+                  times,
+                });
+              }
+            } catch {
+              // Notification failures cannot affect ingestion or finalization.
+            }
+          }
 
           // V2.23 P2-3: Record canonical bracketed RFC Message-ID in synced_inbound_messages (zero SQL migration)
           // so a BFF restart (clearing in-memory dedupCache) never causes Stalwart JMAP fallback to double-push.

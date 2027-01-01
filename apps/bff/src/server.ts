@@ -9,6 +9,11 @@ import {
 } from './auth/host-assertion';
 import { InMemoryStalwartAdapter } from './kernel/in-memory-stalwart-adapter';
 import type { SelfHostedMailKernelAdapter } from './kernel/types';
+import { registerBotInbound } from './routes/bot-inbound';
+import { WebhookStore } from './store/bot-inbound-webhooks';
+import { PgBffStore } from './store/pg-store';
+import { BotInbound } from './webhooks/bot-inbound';
+import { decodeSvixSecret } from './webhooks/svix-verify';
 import { registerAiRoutes } from './routes/ai';
 import { registerAuthAndHealthRoutes } from './routes/auth-health';
 import { registerBotGatewayRoutes } from './routes/bot-gateway';
@@ -73,7 +78,10 @@ export async function createBffServer(
 ): Promise<BffServerContext> {
   const store = options.store ?? new InMemoryTransactionalStore();
   const kernel = await GatewayBackedKernelAdapter(store, options.kernel ?? new InMemoryStalwartAdapter());
-  const inboundMailNotifier =
+  const enabled = /^(1|true)$/i.test(process.env.BFF_W25_ENABLED ?? '');
+  const active = enabled && !options.inboundMailNotifier &&
+    !process.env.BFF_BOT_INBOUND_WEBHOOK_MAP_JSON?.trim();
+  const inboundMailNotifier = enabled ? undefined :
     options.inboundMailNotifier instanceof InboundMailWebhookDispatcher
       ? options.inboundMailNotifier
       : options.inboundMailNotifier
@@ -111,10 +119,26 @@ export async function createBffServer(
     timeoutMs: options.inboundWebhook?.timeoutMs,
   });
 
+  const ready = () => active && Boolean(decodeSvixSecret(options.inboundWebhook?.webhookSecret)) &&
+    resendInboundClient.canNotify();
+  const notificationStore = store instanceof PgBffStore && store.notificationPool
+    ? new WebhookStore(store.notificationPool())
+    : undefined;
+  if (active) await notificationStore?.prepare();
+  const notifications = notificationStore ? new BotInbound(notificationStore, ready) : undefined;
   const app = Fastify({
-    logger: options.logger ?? false,
+    logger: options.logger ? {
+      serializers: {
+        req: (request: { method: string }) => ({ method: request.method }),
+        res: (reply: { statusCode: number }) => ({ statusCode: reply.statusCode }),
+        err: () => ({ type: 'Error', message: '', stack: '' }),
+      },
+    } : false,
   });
 
+  app.addHook('preClose', async () => {
+    await notifications?.close();
+  });
   app.addHook('onClose', async () => {
     resendInboundClient.close();
     if (inboundMailNotifier) {
@@ -214,10 +238,12 @@ export async function createBffServer(
     inboundMailNotifier,
   });
   registerAiRoutes(app, { store, security, fetchImpl: options.aiFetchImpl });
+  await registerBotInbound(app, store, security, notifications);
   await registerInboundWebhookRoutes(app, {
     store,
     config: options.inboundWebhook,
     resendInboundClient,
+    notifications: active ? notifications : undefined,
     inboundMailNotifier,
   });
 

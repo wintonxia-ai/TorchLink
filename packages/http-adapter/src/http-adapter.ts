@@ -115,6 +115,13 @@ export function isAuthSessionController(
   return typeof candidate.login === 'function' && typeof candidate.logout === 'function';
 }
 
+const webhookState = z.object({
+  masked: z.literal('********').nullable(),
+  enabled: z.boolean(),
+  lastStatus: z.number().int().min(200).max(599).nullable(),
+  lastErrorCategory: z.enum(['key', 'policy', 'dns', 'tls', 'network', 'timeout', 'redirect', 'http']).nullable(),
+}).strict();
+
 const AuthLoginResponseSchema = z.object({
   authenticated: z.literal(true),
   csrfToken: z.string().min(1),
@@ -140,11 +147,48 @@ export class HttpDataAdapter implements DataAdapter, AuthSessionController {
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
   #csrfToken: string | null = null;
+  readonly inboundWebhook?: DataAdapter['inboundWebhook'];
 
   constructor(options: HttpDataAdapterOptions = {}) {
     this.baseUrl = (options.baseUrl ?? '/api/v1').replace(/\/$/, '');
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.timeoutMs = options.timeoutMs ?? 10000;
+    const { location } = globalThis as { location?: { origin: string } };
+    if (location &&
+        (this.baseUrl === '/api/v1' || this.baseUrl === `${location.origin}/api/v1`)) {
+      this.inboundWebhook = async (botId, method, signal, etag, url) => {
+        if (!/^[A-Za-z0-9_-]{1,128}$/.test(botId)) throw 400;
+        const path = `/bots/${botId}/inbound-webhook${method === 'POST' ? '/test' : ''}`;
+        const headers = new Headers();
+        if (method !== 'GET') {
+          if (!this.#csrfToken || !etag) throw 403;
+          headers.set('X-CSRF-Token', this.#csrfToken);
+          headers.set('If-Match', etag);
+        }
+        const data = method === 'PUT' ? { url } : method === 'PATCH' ? { enabled: false } : undefined;
+        if (data) headers.set('Content-Type', 'application/json');
+        try {
+          const init = {
+            method,
+            headers,
+            signal: AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]),
+            mode: 'same-origin',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            redirect: 'error',
+            referrerPolicy: 'no-referrer',
+            body: JSON.stringify(data),
+          } as const;
+          const response = await this.fetchImpl(this.baseUrl + path, init);
+          if (response.status !== 200) throw response.status;
+          const token = response.headers.get('etag');
+          if (!token || !/^"[a-f0-9]{64}"$/.test(token)) throw 500;
+          return { etag: token, ...webhookState.parse(await response.json()) };
+        } catch (code) {
+          throw typeof code === 'number' ? code : 503;
+        }
+      };
+    }
   }
 
   private async buildHttpErrorFromResponse(

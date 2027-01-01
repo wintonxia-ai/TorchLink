@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
   getRevocationStateLabel,
@@ -11,6 +11,8 @@ import {
   type BotPublicCardPreview,
   type BusinessCardCanvas,
   type EnterpriseProfile,
+  type DataAdapter,
+  type InboundWebhookState,
   type IssueBotGatewayTokenResult,
   type PublicEnterpriseCard,
 } from '@torchlink/core-sdk';
@@ -90,6 +92,97 @@ function statusBadge(status: BotIdentityRecord['status']) {
         cls: 'bg-[var(--muted)] text-[var(--muted-foreground)] border-[var(--border)]',
       };
   }
+}
+
+const actions = {
+  PUT: '保存并启用',
+  POST: '测试',
+  PATCH: '停用',
+  DELETE: '清除',
+} as const;
+
+const problems: Record<number, string> = {
+  401: '请重新登录', 403: '无管理权限', 404: '找不到此 Bot', 409: '请核对启用状态和独立凭据',
+  412: '配置已变化，请刷新', 422: '请检查 HTTPS 地址', 429: '操作频繁，请稍后再试',
+  503: '服务暂不可用',
+};
+
+function InboundCard({ bot, api }: {
+  bot: BotIdentityRecord;
+  api: NonNullable<DataAdapter['inboundWebhook']>;
+}) {
+  const { session } = useHost();
+  const input = useRef<HTMLInputElement>(null);
+  const request = useRef<AbortController | null>(null);
+  const [state, setState] = useState<InboundWebhookState>();
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+  const run = useCallback(async (method: keyof typeof actions | 'GET', etag?: string) => {
+    const url = method === 'PUT' ? input.current?.value : undefined;
+    if (input.current) input.current.value = '';
+    request.current?.abort();
+    const ctrl = new AbortController();
+    request.current = ctrl;
+    setNotice('');
+    setBusy(true);
+    try {
+      const updated = await api(bot.id, method, ctrl.signal, etag, url);
+      if (ctrl.signal.aborted) return;
+      setState(updated);
+      if (method === 'POST') setNotice(updated.lastErrorCategory ? '测试失败' : '测试成功');
+    } catch (code) {
+      if (ctrl.signal.aborted) return;
+      if (code === 412 || code === 403 || code === 401) setState(undefined);
+      setNotice(problems[Number(code)] ?? '操作失败，请检查后重试');
+    } finally {
+      if (!ctrl.signal.aborted) setBusy(false);
+    }
+  }, [api, bot.id]);
+
+  useLayoutEffect(() => {
+    const field = input.current;
+    const clear = () => {
+      if (field) field.value = '';
+      request.current?.abort();
+    };
+    setState(undefined);
+    if (session.auth_mode === 'httponly_cookie') void run('GET');
+    const restore = (event: PageTransitionEvent) => {
+      if (event.persisted) void run('GET');
+    };
+    window.addEventListener('pagehide', clear);
+    window.addEventListener('pageshow', restore);
+    return () => {
+      clear();
+      window.removeEventListener('pagehide', clear);
+      window.removeEventListener('pageshow', restore);
+    };
+  }, [run, session]);
+
+  const eligible = bot.status === 'active' && bot.mcpGatewayCredential?.status === 'active';
+  return (
+    <section className="rounded-[14px] border border-[var(--border)] bg-[var(--card)] p-4 text-sm space-y-3">
+      <div className="flex flex-wrap items-center gap-3" aria-live="polite">
+        <strong>收信提醒</strong>
+        {state && <span>{state.masked ?? '未配置'} {state.enabled ? '已启用' : '未启用'}</span>}
+        {state?.lastStatus && <span>目标 HTTP {state.lastStatus}</span>}
+        <span>{notice} {state?.lastErrorCategory}</span>
+        {!state && !busy && <button type="button" onClick={() => void run('GET')}>刷新</button>}
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <input ref={input} type="password" autoComplete="off" spellCheck={false} disabled={!state || busy || !eligible}
+          aria-label="收信提醒地址" placeholder="粘贴新的 HTTPS 地址" data-private data-1p-ignore data-lpignore="true"
+          className="min-w-0 flex-1 rounded-lg border border-[var(--input)] bg-[var(--card)] px-3 py-2" />
+        {(Object.keys(actions) as (keyof typeof actions)[]).map(method => (
+          <button key={method} type="button" onClick={() => void run(method, state?.etag)}
+            disabled={!state || busy || (method === 'PUT' && !eligible) || (method === 'POST' && !state.enabled)}
+            className="rounded-lg border border-[var(--input)] px-3 py-2 hover:bg-[var(--muted)] disabled:opacity-50">
+            {actions[method]}
+          </button>
+        ))}
+      </div>
+    </section>
+  );
 }
 
 export interface BotIdentityAppProps {
@@ -1123,6 +1216,11 @@ export function BotIdentityApp({ refreshSignal = 0 }: BotIdentityAppProps) {
                   </pre>
                 </div>
               </section>
+
+              {adapter.mode === 'http' && adapter.inboundWebhook && session.role === 'manager' &&
+                session.auth_mode === 'httponly_cookie' && !session.roles.includes('ops_admin') && (
+                  <InboundCard key={activeBot.id} bot={activeBot} api={adapter.inboundWebhook} />
+                )}
 
               {/* 渐进披露：高级安全与核验设置（收纳标准 X.509 证书握手 + 企业内部编号 + 官方权威 AIC + 对外核验页） */}
               <div className="rounded-[14px] border border-[var(--border)] bg-[var(--card)] p-4 shadow-[var(--shadow-card)]">

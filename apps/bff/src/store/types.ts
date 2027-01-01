@@ -301,6 +301,7 @@ export interface ResolvedInboundRecipient {
   principalId?: string;
   bot?: BotEntity;
   botDisabledOrRevoked?: boolean;
+  recipientEpoch?: string;
 }
 
 export interface IngestInboundEmailInput {
@@ -334,6 +335,7 @@ export interface IngestInboundEmailInput {
 }
 
 export interface IngestInboundEmailResult {
+  committedBotId?: string;
   thread: MailThread;
   message: MailMessage;
   mergedIntoExistingThread: boolean;
