@@ -371,6 +371,7 @@ describe('TorchLink V2.9: @torchlink/mcp-server Real Stdio Subprocess End-to-End
         'torchlink_confirm_calendar_invitation',
         'torchlink_list_calendar_invitations',
         'torchlink_get_calendar_invitation',
+        'torchlink_lookup_action',
       ]);
 
       // 4. torchlink_whoami
@@ -1384,7 +1385,9 @@ describe('TorchLink V2.20: @torchlink/mcp-server torchlink_download_attachment E
 
         // 1. tools/list has all 19 tools
         const listTools = await mcp.request('tools/list');
-        expect((listTools.result?.tools as unknown[]).length).toBe(19);
+        const inventory=listTools.result?.tools as {name:string}[];
+        expect(inventory.filter(t=>t.name!=='torchlink_lookup_action').length).toBe(19);
+        expect(inventory).toHaveLength(20);
 
         // 2. torchlink_list_threads with offset pagination
         const page1Res = await mcp.request('tools/call', {
@@ -1698,7 +1701,8 @@ describe('TorchLink V2.20: @torchlink/mcp-server torchlink_download_attachment E
         const toolNames = ((toolsRes.result?.tools as Array<{ name: string }>) ?? []).map(
           (t) => t.name,
         );
-        expect(toolNames).toHaveLength(19);
+        expect(toolNames.filter(t=>t!=='torchlink_lookup_action')).toHaveLength(19);
+        expect(toolNames).toHaveLength(20);
         expect(toolNames).toContain('torchlink_list_calendar_events');
         expect(toolNames).toContain('torchlink_query_free_busy');
         expect(toolNames).toContain('torchlink_preview_calendar_invitation');

@@ -921,8 +921,14 @@ export class PgBffStore implements BffStore {
   }
 
   async getDraftRecord(scope: IsolationScope, draftId: string): Promise<StoredDraftRecord | null> {
+    const stamp = `CASE WHEN current_setting('track_counts')='on' AND NOT pg_is_in_recovery() AND isfinite(updated_at)
+      THEN jsonb_build_array(tenant_id,legal_entity_id,project_id,draft_id,principal_id,sender_mode,bot_id,
+        extract(epoch from updated_at),xmin::text,current_database(),pg_postmaster_start_time(),inet_server_addr(),
+        tableoid,pg_relation_filenode(tableoid),(SELECT relfrozenxid::text FROM pg_class WHERE oid=compose_drafts.tableoid),
+        pg_stat_get_last_vacuum_time(tableoid),pg_stat_get_last_autovacuum_time(tableoid),
+        trunc(pg_snapshot_xmax(pg_current_snapshot())::text::numeric/4294967296))::text END`;
     const res = await this.pool.query(
-      `SELECT * FROM compose_drafts
+      `SELECT *, CASE WHEN pg_current_xact_id_if_assigned() IS NULL THEN ${stamp} END AS draft_version FROM compose_drafts
         WHERE draft_id = $1 AND tenant_id = $2 AND legal_entity_id = $3 AND project_id = $4
         LIMIT 1`,
       [draftId, scope.tenantId, scope.legalEntityId, scope.projectId],
@@ -932,6 +938,29 @@ export class PgBffStore implements BffStore {
     return {
       draft: mapDraftRow(row),
       principalId: row.principal_id ? String(row.principal_id) : undefined,
+      consumeFrozen: async () => {
+        const version = row.draft_version;
+        row.draft_version = null;
+        if (!version || !row.principal_id || row.thread_id || row.attachments_json?.length) return false;
+        if (!row.tenant_id || !row.legal_entity_id || !row.project_id || !draftId) return false;
+        if (row.sender_mode === 'bot' ? !row.bot_id : row.bot_id !== null) return false;
+        const c = await this.pool.connect().catch(() => null);
+        if (!c) return false;
+        try {
+          await c.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+          await c.query("SET LOCAL statement_timeout='2s'");
+          await c.query('LOCK TABLE compose_drafts IN SHARE UPDATE EXCLUSIVE MODE NOWAIT');
+          const sql = `DELETE FROM compose_drafts WHERE draft_id=$1 AND (bot_id IS NULL)=$3 AND ${stamp}=$2`;
+          const { rowCount } = await c.query(sql, [draftId, version, row.sender_mode === 'human']);
+          if (rowCount !== 0 && rowCount !== 1) throw Error();
+          const commit = await c.query('COMMIT');
+          return rowCount === 1 && 'command' in commit && commit.command === 'COMMIT';
+        } catch {
+          console.error('DRAFT_CONSUMPTION_UNCONFIRMED');
+          await c.query('ROLLBACK').catch(() => undefined);
+          return false;
+        } finally { c.release() }
+      },
     };
   }
 
@@ -2367,6 +2396,7 @@ export class PgBffStore implements BffStore {
             AND tenant_id = $2
             AND legal_entity_id = $3
             AND project_id = $4
+            AND lifecycle_state NOT IN ('revoking','revoked')
           RETURNING *`,
         [botId, scope.tenantId, scope.legalEntityId, scope.projectId, revokedAtIso],
       );

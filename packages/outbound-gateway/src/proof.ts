@@ -1,8 +1,30 @@
 import type { Principal } from "./config.js";
 import type { Query } from "./jmap.js";
-import type { Action } from "./lookup.js";
+import { type Action, targets } from "./lookup.js";
 import { check, type Dict, nonempty, object } from "./protocol.js";
 
+export const fields = ["id", "emailId", "threadId", "identityId", "envelope", "deliveryStatus", "undoStatus"];
+const verified = process.env.OGW_VERIFIED_JMAP === "stalwart-ce/0.13.3:immediate";
+export function statuses(a: Action, { undoStatus: undo, deliveryStatus }: Dict) {
+  const emails = targets(a);
+  const ds = deliveryStatus as Record<string, Dict>;
+  const valid = ds && typeof ds === "object" && !Array.isArray(ds) && Object.keys(ds).every((k) => emails.includes(k));
+  const ce = verified && a.to_list && process.env.OGW_PROFILE === "v2";
+  function packet(item: Dict | undefined) {
+    if (item?.delivered === "no") return "R";
+    if (undo != null && undo !== "final" && !(ce && undo === "pending")) return "U";
+    if (item == null || undo == null) return "?";
+    if (ce && undo === "final" && item.delivered === "unknown" && item.smtpReply === "250 2.1.5 Queued") return "A";
+    const ok = typeof item.smtpReply === "string" && /^2\d\d( |$)/.test(item.smtpReply);
+    return ok && (item.delivered === "yes" || item.delivered === "queued") ? "A" : "U";
+  }
+  const codes = emails.map((k, i) => {
+    const current = valid ? packet(ds[k]) : ds == null ? packet(undefined) : "U";
+    return ["R", "U", "A", "?"].find((code) => code === current || code === a.r2?.[i]);
+  });
+  a.r2 = codes.join("");
+  return undo == null || ds == null || (valid && emails.some((k) => ds[k] == null));
+}
 type Page = { state: string; ids: string[]; total: number };
 type Binding = { email: string; identity: string; from: string; to: string[] };
 type Read = (method: Query, args: Dict) => Promise<Dict>;
@@ -60,8 +82,10 @@ export async function prove(box: Principal["box"], a: Action, maxGet: number, re
   async function get(ids: string[], mail = false) {
     check(ids.length && ids.length <= maxGet);
     const properties = mail
-      ? ["id", "messageId", "threadId", "from", "to"]
-      : ["id", "emailId", "threadId", "identityId", "envelope"];
+      ? ["id", "messageId", "threadId", "from", "to", ...(a.to_list ? ["cc", "bcc"] : [])]
+      : a.to_list
+        ? fields
+        : fields.slice(0, 5);
     const result = await read(mail ? "Email/get" : "EmailSubmission/get", { ids, properties });
     if (!mail) {
       check(nonempty(result.state));
@@ -90,7 +114,13 @@ export async function prove(box: Principal["box"], a: Action, maxGet: number, re
     const [row] = await get(first.ids, true);
     check(row && nonempty(row.threadId));
     consistent(single(row.messageId) === a.rfc_message_id && address(single(row.from)) === box.sender_address);
-    consistent(address(single(row.to)) === a.recipient);
+    if (a.to_list) {
+      for (const [name, values] of Object.entries({ to: a.to_list, cc: a.cc_list, bcc: [] })) {
+        const list = row[name] === null ? [] : row[name];
+        check(Array.isArray(list));
+        consistent(JSON.stringify(list.map(address)) === JSON.stringify(values));
+      }
+    } else consistent(address(single(row.to)) === a.recipient);
     return { first, thread: row.threadId, email: first.ids[0] };
   }
 
@@ -108,13 +138,15 @@ export async function prove(box: Principal["box"], a: Action, maxGet: number, re
     const from = address(envelope.mailFrom);
     if (emailId === email) consistent(from === box.sender_address);
     check(Array.isArray(envelope.rcptTo));
-    if (emailId === email) consistent(envelope.rcptTo.length === 1);
+    const group = targets(a);
+    if (emailId === email) consistent(envelope.rcptTo.length === group.length);
     const to = envelope.rcptTo.map(address);
-    if (emailId === email) consistent(to[0] === a.recipient);
+    if (emailId === email) consistent(JSON.stringify(to.toSorted()) === JSON.stringify(group.sort()));
     const entry = { email: emailId, identity: identityId, from, to };
     // The final decision is made against the complete B set, never the first A match.
     const prior = all.get(id);
     consistent(!prior || JSON.stringify(prior) === JSON.stringify(entry));
+    if (a.to_list && emailId === email) statuses(a, row);
     all.set(id, entry);
   }
 
@@ -143,7 +175,7 @@ export async function prove(box: Principal["box"], a: Action, maxGet: number, re
 
   try {
     check(Number.isSafeInteger(maxGet) && maxGet > 0);
-    consistent(box.recipient === a.recipient);
+    consistent((a.to_list?.[0] ?? box.recipient) === a.recipient);
     const { first, thread, email } = await locate();
     if (!first.total) {
       stable(first, (await locate()).first);

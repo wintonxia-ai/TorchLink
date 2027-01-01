@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { setTimeout as pause } from "node:timers/promises";
 import { database } from "./database.mjs";
-import { fixture, key, launch, mail, message, sender, settings } from "./fixtures.mjs";
+import { fixture, key, launch, mail, message, sender, settings, upgradeSql } from "./fixtures.mjs";
+import { reportRecipients, verifyRecord } from "./recipients.mjs";
 import { bootCases } from "./startup.mjs";
+import { assertWire } from "./wire.mjs";
 
 const base = "/v1/outbound/";
 const actions = `${base}actions/`;
@@ -62,9 +64,11 @@ async function suite(admin, request, count, { n, wait, arm, events }) {
   await send({ ...message(), caller_subject: "other" }, 400);
   await send({ ...message(), recipient: sender }, 403);
 
+  await pause(3100);
   const i = message();
   const start = events.length;
   const replies = await Promise.all(Array.from({ length: 16 }, () => send(i)));
+  verifyRecord(events, "accepted", 0);
   assert(replies.every((r) => [200, 202].includes(r.status)));
   const accepted = replies.filter((r) => r.status === 200).length;
   assert(accepted >= 1 && new Set(replies.map((r) => r.body.action_id)).size === 1);
@@ -77,6 +81,8 @@ async function suite(admin, request, count, { n, wait, arm, events }) {
     ["jmap", "jmap", "claimed", "jmap", "batch"],
   );
   assert.equal(n("batch"), 1);
+  assertWire(events.slice(start));
+  reportRecipients(events.slice(start), 1);
   await count(a.rfc_message_id, 1);
   const before = n("jmap");
   const conflict = await send(message(i.effect_key, "other subject"), 409);
@@ -88,17 +94,23 @@ async function suite(admin, request, count, { n, wait, arm, events }) {
     16 - accepted,
   );
 
+  await pause(3100);
+  const lostStart = events.length;
   await arm("dropReceipt");
   const lost = message();
   const uncertain = await send(lost, 202);
+  verifyRecord(events, "reconcile_pending", 0);
   assert.equal(uncertain.body.error_code, "UNCONFIRMED");
   assert.deepEqual(await mcp({ effect_key: lost.effect_key }), (await get(lost)).body);
   assert.equal(n("receiptDropped"), 1);
+  assertWire(events.slice(lostStart));
+  reportRecipients(events.slice(lostStart), 1, true);
   const pending = await row(lost);
   assert(pending.jmap_submission_id === null && pending.jmap_email_id === null);
   await arm("normal");
   await count(pending.rfc_message_id, 1);
   assert.equal((await reconcile(lost, 200)).body.state, "accepted");
+  verifyRecord(events, "accepted", 0, "reconcile");
   assert.deepEqual(await audit(lost), ["registered", "claimed", "uncertain", "accepted_lookup"]);
   const repaired = await row(lost);
   assert(repaired.jmap_email_id && repaired.jmap_submission_id);
@@ -239,8 +251,10 @@ async function suite(admin, request, count, { n, wait, arm, events }) {
 async function main() {
   const mailbox = await mail(config.stalwart);
   await database(config.postgres, async (admin, writer, reader) => {
+    const upgraded = process.argv.includes("--upgrade");
+    if (upgraded) await admin.query(upgradeSql());
     await fixture(writer, reader, mailbox.env, async (env, request, port) => {
-      await bootCases(admin, env, port);
+      await bootCases(admin, env, port, upgraded);
       await launch(env, port, "native", "normal", (state) => suite(admin, request, mailbox.count, state));
     });
   });

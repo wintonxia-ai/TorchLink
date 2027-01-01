@@ -1645,7 +1645,9 @@ describe('PgBffStore Complete Parameterized SQL Coverage (Zero Unimplemented Met
         savedJsonbParam = typeof values?.[17] === 'string' ? values[17] : null;
         return { rows: [{ draft_id: 'd_v221_html' }], rowCount: 1 };
       }
-      if (sql.includes('SELECT * FROM compose_drafts')) {
+      if (sql.includes('SELECT * FROM compose_drafts') ||
+          (sql.includes('SELECT *, CASE WHEN pg_current_xact_id_if_assigned() IS NULL') &&
+            sql.includes('END AS draft_version FROM compose_drafts') && sql.includes('WHERE draft_id = $1'))) {
         return {
           rows: [
             {
@@ -1739,6 +1741,7 @@ describe('PgBffStore Complete Parameterized SQL Coverage (Zero Unimplemented Met
     ).toBe(false);
 
     const loaded = await store.getDraftRecord(scope, 'd_v221_html');
+    expect(queries.filter(q => q.text.includes('AS draft_version FROM compose_drafts'))).toHaveLength(1);
     expect(loaded).not.toBeNull();
     expect(loaded!.principalId).toBe('prn_real_human_owner');
     expect(loaded!.draft.ownerBotId).toBe('bot_1');

@@ -1,7 +1,7 @@
 import type { Pool, PoolClient } from "pg";
 import type { Principal } from "./config.js";
 import { transaction } from "./database.js";
-import { type Action, binding, columns, find, owner } from "./lookup.js";
+import { type Action, binding, columns, find, owner, resolveBox } from "./lookup.js";
 import { check, Fault, type Intent } from "./protocol.js";
 
 export function write<T>(db: Pool, fn: (c: PoolClient) => Promise<T>) {
@@ -20,7 +20,7 @@ async function audit(c: PoolClient, p: Principal, a: Action, event: string) {
   await c.query(
     `insert into tl_ogw.audit_events(actor_subject,event_type,action_id,state_version,reason)
     values($1,$2,$3,$4,$5)`,
-    [p.sub, event, a.action_id, a.state_version, a.error_code],
+    [p.sub, event, a.action_id, a.state_version, a.r2 ?? a.error_code],
   );
 }
 
@@ -37,8 +37,8 @@ export async function cas(c: PoolClient, p: Principal, old: Action, change: Chan
     state=$9,state_version=state_version+1,updated_at=clock_timestamp(),error_code=$10,
     claimed_at=case when $9='claimed' then clock_timestamp() else claimed_at end,
     jmap_email_id=$11,jmap_submission_id=$12
-    where ${owner} and effect_key=$5 and action_id=$6 and state=$7 and state_version=$8
-    returning ${columns}`,
+    where ${owner(p)} and effect_key=$5 and action_id=$6 and state=$7 and state_version=$8
+    returning ${columns(p)}`,
     [
       ...binding(p),
       old.effect_key,
@@ -52,7 +52,15 @@ export async function cas(c: PoolClient, p: Principal, old: Action, change: Chan
     ],
   );
   if (!rows.length) return { won: false, action: await read(c, p, old.effect_key) };
+  if (p.space && change.state === "accepted") {
+    check(old.r2 && /^[ARU?]+$/.test(old.r2));
+    rows[0].r2 = "R2:" + old.r2.replaceAll("?", "U");
+  }
   await audit(c, p, rows[0], change.event);
+  if (rows[0].r2) {
+    const action = await read(c, p, old.effect_key);
+    return { won: true, action: { ...action, direct: change.event === "accepted_direct" } };
+  }
   return { won: true, action: rows[0] };
 }
 
@@ -79,11 +87,16 @@ export async function register(db: Pool, p: Principal, i: Intent) {
   let checked = false;
   try {
     const outcome = await write(db, async (c) => {
+      await resolveBox(c, p);
+      const r = i.rich;
+      const extra = p.domain ? ",wire_domain,space_key,to_list,cc_list,bcc_list" : "";
+      const values = p.domain ? [p.domain, p.space, r?.to, r?.cc, r?.bcc] : [];
       const result = await c.query<Action>(
         `insert into tl_ogw.outbound_actions
-        (caller_subject,sender_address,account_id,identity_id,effect_key,recipient,intent_sha256)
-        values($1,$2,$3,$4,$5,$6,decode($7,'hex')) on conflict(effect_key) do nothing returning ${columns}`,
-        [...binding(p), i.effect_key, i.recipient, i.intent_sha256],
+        (caller_subject,sender_address,account_id,identity_id,effect_key,recipient,intent_sha256${extra})
+        values($1,$2,$3,$4,$5,$6,decode($7,'hex')${extra ? ",$8,$9,$10,$11,$12" : ""})
+        on conflict(effect_key) do nothing returning ${columns(p)}`,
+        [...binding(p), i.effect_key, i.recipient, i.intent_sha256, ...values],
       );
       if (!result.rowCount) return replay(await read(c, p, i.effect_key));
       const action = result.rows[0];

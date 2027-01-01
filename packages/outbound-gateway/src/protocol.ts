@@ -8,6 +8,7 @@ const statuses = {
   NOT_FOUND: 404,
   INTENT_MISMATCH: 409,
   NOT_RECONCILABLE: 409,
+  BINDING_CONFLICT: 409,
   UNSUPPORTED_MEDIA_TYPE: 415,
   PREP_FAILED: 502,
   GUARD_FAILED: 503,
@@ -107,4 +108,5 @@ export function intent(input: unknown, box: { sender_address: string; recipient:
   return frozen;
 }
 
-export type Intent = ReturnType<typeof intent>;
+export type Rich = ReturnType<typeof import("./rich.js").richIntent>;
+export type Intent = ReturnType<typeof intent> & { rich?: Rich["rich"] };

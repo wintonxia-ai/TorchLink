@@ -78,6 +78,7 @@ export interface KernelCalendarPart {
 }
 
 export interface KernelSubmitEmailRequest {
+  gateway?: () => Promise<KernelSubmitEmailResult>;
   actionId: string;
   mailboxAddress: string;
   fromDisplay: string;
@@ -103,6 +104,7 @@ export interface KernelSubmitEmailRequest {
 }
 
 export interface KernelSubmitCalendarInvitationRequest {
+  gateway?: () => Promise<KernelSubmitEmailResult>;
   actionId: string;
   mailboxAddress: string;
   fromDisplay: string;
@@ -116,6 +118,7 @@ export interface KernelSubmitCalendarInvitationRequest {
 }
 
 export interface KernelSubmitEmailResult {
+  effect_key?: string;
   /**
    * - 'accepted': Kernel explicitly confirmed atomic Email/set + EmailSubmission/set
    * - 'rejected': Kernel explicitly returned notCreated/methodError or fail-closed pre-submit check (guaranteed NOT sent)
@@ -164,6 +167,7 @@ export interface KernelProviderRecheckResult {
 }
 
 export interface KernelProvisionBotResult {
+  fresh?: boolean;
   stalwartAccountId: string;
   provisionedMailbox: string;
   /** Credentials stay strictly inside BFF/kernel boundary; never returned to Bot runtime */

@@ -1,7 +1,10 @@
 import { request } from "node:https";
 import { connect, type TLSSocket } from "node:tls";
 import type { Config, Principal } from "./config.js";
-import { check, type Dict, digest, type Intent, nonempty, object, parse } from "./protocol.js";
+import type { Action } from "./lookup.js";
+import { fields, statuses } from "./proof.js";
+import { check, type Dict, digest, type Intent, nonempty, object, parse, type Rich } from "./protocol.js";
+import { mime } from "./rich.js";
 
 type Box = Principal["box"];
 const using = ["core", "mail", "submission"].map((s) => `urn:ietf:params:jmap:${s}`);
@@ -10,7 +13,7 @@ const max = 4 * 1024 * 1024;
 const limits = new WeakMap<Box, number>();
 export const getLimit = (box: Box) => limits.get(box) ?? 0;
 
-function rpc(url: string, box: Box, signal: AbortSignal, calls?: unknown[]) {
+function rpc(url: string, box: Box, signal: AbortSignal, calls?: unknown[] | Buffer, type = "application/json") {
   return new Promise<Dict>((resolve, reject) => {
     const req = request(
       url,
@@ -19,7 +22,7 @@ function rpc(url: string, box: Box, signal: AbortSignal, calls?: unknown[]) {
         signal,
         agent: false,
         rejectUnauthorized: true,
-        headers: { authorization: box.auth, "content-type": "application/json" },
+        headers: { authorization: box.auth, "content-type": type },
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -32,7 +35,7 @@ function rpc(url: string, box: Box, signal: AbortSignal, calls?: unknown[]) {
         });
         res.on("end", () => {
           try {
-            check(res.statusCode === 200 && res.complete);
+            check((res.statusCode === 200 || (Buffer.isBuffer(calls) && res.statusCode === 201)) && res.complete);
             const result = parse(Buffer.concat(chunks));
             object(result);
             resolve(result);
@@ -43,7 +46,7 @@ function rpc(url: string, box: Box, signal: AbortSignal, calls?: unknown[]) {
       },
     );
     req.on("error", reject);
-    req.end(calls ? JSON.stringify({ using, methodCalls: calls }) : undefined);
+    req.end(Buffer.isBuffer(calls) ? calls : calls ? JSON.stringify({ using, methodCalls: calls }) : undefined);
   });
 }
 
@@ -96,41 +99,60 @@ export async function discover(config: Config, box: Box, signal: AbortSignal) {
   const sent = find("Mailbox/get", "m", "role", "sent");
   check(drafts !== sent);
   limits.set(box, limit);
-  return { drafts, sent };
+  return { drafts, sent, upload: s.uploadUrl, core, caps: caps[mail] };
 }
 
-export function batch(box: Box, input: Intent, bareId: string, drafts: string, sent: string) {
+export function batch(
+  box: Box,
+  input: Intent,
+  bareId: string,
+  drafts: string,
+  sent: string,
+  ids: Record<string, string> = {},
+  blobId?: string,
+) {
   const { sender, recipient, subject, body_text } = input;
   const { accountId, identityId } = box;
-  check(sender === box.sender_address && recipient === box.recipient && digest(input) === input.intent_sha256);
+  const r = input.rich;
+  check(sender === box.sender_address && (r || (recipient === box.recipient && digest(input) === input.intent_sha256)));
+  const addr = (email: string) => ({ email });
+  const draft = { mailboxIds: { [drafts]: true }, keywords: { $draft: true } };
   const d = {
-    mailboxIds: { [drafts]: true },
-    keywords: { $draft: true },
+    ...draft,
     messageId: [bareId],
-    from: [{ email: sender }],
-    to: [{ email: recipient }],
+    from: [{ email: sender, name: r?.from_display || undefined }],
+    to: r?.to_display ? [{ email: recipient, name: r.to_display }] : (r?.to ?? [recipient]).map(addr),
+    cc: r?.cc.length ? r.cc.map(addr) : undefined,
+    inReplyTo: r?.in_reply_to ? [r.in_reply_to] : undefined,
+    references: r?.references.length ? r.references : undefined,
+    attachments: r?.files.length
+      ? r.files.map(({ type, id, name }) => ({ blobId: ids[id], type, name, disposition: "attachment" }))
+      : undefined,
     subject,
     textBody: [{ partId: "1", type: "text/plain" }],
-    bodyValues: { "1": { value: body_text } },
+    htmlBody: r?.body_html != null ? [{ partId: "2", type: "text/html" }] : undefined,
+    bodyValues: { "1": { value: body_text }, "2": r?.body_html != null ? { value: r.body_html } : undefined },
   };
   const s = {
     emailId: "#d",
     identityId,
-    envelope: { mailFrom: { email: sender }, rcptTo: [{ email: recipient }] },
+    envelope: { mailFrom: { email: sender }, rcptTo: (r?.recipients ?? [recipient]).map(addr) },
   };
   const onSuccessUpdateEmail = { "#s": { "keywords/$draft": null, mailboxIds: { [sent]: true } } };
   return Buffer.from(
     JSON.stringify({
       using,
       methodCalls: [
-        ["Email/set", { accountId, create: { d } }, "c0"],
+        blobId
+          ? ["Email/import", { accountId, emails: { d: { ...draft, blobId } } }, "c0"]
+          : ["Email/set", { accountId, create: { d } }, "c0"],
         ["EmailSubmission/set", { accountId, create: { s }, onSuccessUpdateEmail }, "c1"],
       ],
     }),
   );
 }
 
-export function receipt(data: unknown, box: Box, bareId: string) {
+export function receipt(data: unknown, box: Box, bareId: string, r?: Rich["rich"], observed?: Dict[]) {
   function single(value: unknown) {
     check(Array.isArray(value) && value.length === 1);
     return value[0] as unknown;
@@ -156,21 +178,30 @@ export function receipt(data: unknown, box: Box, bareId: string) {
     const [method, result, tag] = responses[2];
     check(method === "Email/set" && tag === "c1" && result.accountId === box.accountId);
     if (result.created != null) object(result.created, "");
+    if (result.notCreated != null) object(result.notCreated, "");
   }
-  const email = created("Email/set", "c0", "d");
+  const email = created(r?.invite ? "Email/import" : "Email/set", "c0", "d");
   const sub = created("EmailSubmission/set", "c1", "s");
   check(sub.row.emailId === undefined || sub.row.emailId === email.id);
   check(sub.row.identityId === undefined || sub.row.identityId === box.identityId);
   const { messageId, from, to } = email.row;
   if (messageId !== undefined) check(single(messageId) === bareId);
   if (from !== undefined) match(single(from), box.sender_address);
-  if (to !== undefined) match(single(to), box.recipient);
+  function group(value: unknown, expected: string[]) {
+    if (value === null && !expected.length) return;
+    check(Array.isArray(value) && value.length === expected.length);
+    for (const [i, v] of value.entries()) match(v, expected[i]);
+  }
+  if (to !== undefined) group(to, r?.to ?? [box.recipient]);
+  if (r && email.row.cc !== undefined) group(email.row.cc, r.cc);
+  if (r && email.row.bcc !== undefined) group(email.row.bcc, []);
   const { envelope } = sub.row;
   if (envelope !== undefined) {
     object(envelope);
     match(envelope.mailFrom, box.sender_address);
-    match(single(envelope.rcptTo), box.recipient);
+    group(envelope.rcptTo, r?.recipients ?? [box.recipient]);
   }
+  observed?.push(email.row, sub.row);
   return { email: email.id, submission: sub.id };
 }
 
@@ -202,12 +233,88 @@ function receive(socket: TLSSocket) {
 }
 
 export async function prepare(config: Config, box: Box, input: Intent, bareId: string, stop: AbortSignal) {
-  const signal = AbortSignal.any([AbortSignal.timeout(3000), stop]);
-  const { drafts, sent } = await discover(config, box, signal);
+  const signal = AbortSignal.any([AbortSignal.timeout(input.rich ? 15000 : 3000), stop]);
+  const { drafts, sent, upload, core, caps } = await discover(config, box, signal);
   signal.throwIfAborted();
   const url = new URL(config.api);
-  const body = batch(box, input, bareId, drafts, sent);
-  const bytes = Buffer.concat([
+  const ids: Record<string, string> = {};
+  let blobId: string | undefined;
+  if (input.rich) {
+    object(caps);
+    const template = new URL("upload/", url).href + "{accountId}/";
+    check(upload === template && Number(core.maxCallsInRequest) >= 2 && Number(core.maxObjectsInSet) >= 1);
+    const target = template.replace("{accountId}", encodeURIComponent(box.accountId));
+    async function put(bytes: Buffer, type: string) {
+      check(bytes.length <= Number(core.maxSizeUpload));
+      const data = await rpc(target, box, signal, bytes, type);
+      check(data.accountId === box.accountId && data.size === bytes.length && nonempty(data.blobId));
+      return data.blobId;
+    }
+    const { files, invite } = input.rich;
+    check(files.reduce((n, f) => n + f.bytes.length, 0) <= Number(caps.maxSizeAttachmentsPerEmail));
+    for (const file of files) ids[file.id] = await put(file.bytes, file.type);
+    if (invite) blobId = await put(mime(input as Rich, bareId), "message/rfc822");
+  }
+  const body = batch(box, input, bareId, drafts, sent, ids, blobId);
+  if (input.rich) check(body.length <= Number(core.maxSizeRequest));
+  const primary = await channel(url, signal);
+  const spare = input.rich ? await channel(url, signal).catch(() => null) : null;
+  if (signal.aborted) {
+    primary.abort();
+    spare?.abort();
+    signal.throwIfAborted();
+  }
+  const bytes = frame(url, box, body);
+  const observed: Dict[] = [];
+  async function complete(a: Action, proof: ReturnType<typeof receipt>, end: number) {
+    const [d, s] = observed;
+    if (s.threadId != null && d.threadId != null) check(s.threadId === d.threadId);
+    if (!statuses(a, s) || !spare?.ready() || performance.now() >= end) return;
+    let row: Dict;
+    try {
+      const args = { accountId: box.accountId, ids: [proof.submission], properties: fields };
+      const method = "EmailSubmission/get";
+      const query = Buffer.from(JSON.stringify({ using, methodCalls: [[method, args, "q"]] }));
+      await spare.write(frame(url, box, query));
+      const extra = await spare.reply;
+      object(extra);
+      check(Array.isArray(extra.methodResponses) && extra.methodResponses.length === 1);
+      const { list, notFound } = response(extra, box, method, "q");
+      check(Array.isArray(list) && list.length === 1 && (!notFound || (Array.isArray(notFound) && !notFound.length)));
+      row = list[0];
+      check(performance.now() < end && row?.id === proof.submission);
+    } catch {
+      return;
+    }
+    const { emailId, identityId, threadId } = row;
+    const thread = s.threadId ?? d.threadId;
+    if (nonempty(emailId)) check(emailId === proof.email);
+    if (nonempty(identityId)) check(identityId === box.identityId);
+    if (nonempty(threadId) && thread != null) check(threadId === thread);
+    const envelope = row.envelope as Dict | undefined;
+    const sender = (envelope?.mailFrom as Dict)?.email;
+    if (nonempty(sender)) check(sender === box.sender_address);
+    if (!Array.isArray(envelope?.rcptTo)) return;
+    const addresses = envelope.rcptTo.map((v) => v?.email);
+    if (!addresses.every(nonempty)) return;
+    check(JSON.stringify(addresses.sort()) === JSON.stringify(input.rich?.recipients.toSorted()));
+    if ([emailId, identityId, threadId, sender].every(nonempty)) statuses(a, row);
+  }
+  return {
+    ...primary,
+    observed,
+    rich: input.rich,
+    ids,
+    complete,
+    write: () => primary.write(bytes),
+    abort() {
+      primary.abort();
+      spare?.abort();
+    },
+  };
+}
+function frame(url: URL, box: Box, body: Buffer) {
+  return Buffer.concat([
     Buffer.from(
       [
         `POST ${url.pathname}${url.search} HTTP/1.1`,
@@ -222,6 +329,8 @@ export async function prepare(config: Config, box: Box, input: Intent, bareId: s
     ),
     body,
   ]);
+}
+async function channel(url: URL, signal: AbortSignal) {
   const socket = connect({
     host: url.hostname,
     port: Number(url.port || 443),
@@ -251,7 +360,7 @@ export async function prepare(config: Config, box: Box, input: Intent, bareId: s
     reply,
     attempted: () => attempted,
     ready: () => !attempted && socket.authorized && socket.writable && !socket.destroyed && !socket.bytesRead,
-    write() {
+    write(bytes: Buffer) {
       attempted = true;
       return new Promise<void>((resolve, reject) => {
         socket.once("close", () => reject(new Error()));

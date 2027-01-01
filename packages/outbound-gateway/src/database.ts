@@ -35,6 +35,7 @@ select encode(sha256(convert_to(string_agg(item,E'\\n' order by item collate "C"
 from parts`;
 const expected = "54b609460fbf9a14873e0a28bb8c2a026069397f1080618b8b662186dd0d6e99";
 
+const upgraded = "54fdb10ed8e37b9ccd9ac2b9d05642f368a17ff8034c7f0d432d7494236bcb92";
 const permissions = `
 with roles as (
  select * from pg_roles where rolname in ('tl_ogw_owner','tl_ogw_reader','tl_ogw_writer')
@@ -58,6 +59,8 @@ select session_user=current_user and current_user=$1 and not pg_is_in_recovery()
  and not exists(select from pg_database d cross join lateral
    aclexplode(coalesce(d.datacl,acldefault('d',d.datdba))) acl
    where d.datname=current_database() and acl.grantee=0)
+ and not exists(select from pg_namespace n cross join lateral aclexplode(n.nspacl) acl
+   where n.nspname='tl_ogw' and acl.grantee=0)
  and not has_schema_privilege('public','USAGE')
  and has_database_privilege(current_database(),'CONNECT')
  and not has_database_privilege(current_database(),'CREATE,TEMP,CONNECT WITH GRANT OPTION')
@@ -69,7 +72,10 @@ select session_user=current_user and current_user=$1 and not pg_is_in_recovery()
  and not exists(select from pg_rewrite where ev_class in (select oid from tables))
  and not exists(select from pg_class where case when relkind='S'
    then has_sequence_privilege(oid,'USAGE,SELECT,UPDATE') else false end)
- and (select count(*)=3 and bool_and(has_table_privilege(oid,'SELECT')
+ and not exists(select from tables t cross join lateral aclexplode(t.relacl) a where a.grantee=0)
+ and not exists(select from tables t join pg_attribute on attrelid=t.oid
+   cross join lateral aclexplode(attacl) a where a.grantee=0)
+ and (select count(*)=$3 and bool_and(has_table_privilege(oid,'SELECT')
    and has_table_privilege(oid,'INSERT')=$2
    and not has_table_privilege(oid,'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,
      INSERT WITH GRANT OPTION,SELECT WITH GRANT OPTION')) from tables)
@@ -82,7 +88,7 @@ select session_user=current_user and current_user=$1 and not pg_is_in_recovery()
  as ok, current_database() db, inet_server_addr() host, inet_server_port() port,
  'tl_ogw'::regnamespace::oid schema_id`;
 
-export async function probe(db: Pool, writer: boolean) {
+export async function probe(db: Pool, writer: boolean, domain?: string) {
   const c = await db.connect();
   c.once("error", () => lostLocks.add(c));
   try {
@@ -90,11 +96,16 @@ export async function probe(db: Pool, writer: boolean) {
     check(version >= 160000 && version < 170000);
     check((await c.query("show transaction_read_only")).rows[0].transaction_read_only === (writer ? "off" : "on"));
     await c.query("BEGIN READ ONLY");
-    const info = (await c.query(permissions, [writer ? "tl_ogw_writer" : "tl_ogw_reader", writer])).rows[0];
-    check(info.ok && (await c.query(shape)).rows[0].fingerprint === expected);
+    const { fingerprint } = (await c.query(shape)).rows[0];
+    const v2 = fingerprint === upgraded;
+    check(v2 || (!domain && fingerprint === expected));
+    if (domain)
+      check(!(await c.query("select 1 from tl_ogw.outbound_actions where wire_domain<>$1 limit 1", [domain])).rowCount);
+    const info = (await c.query(permissions, [writer ? "tl_ogw_writer" : "tl_ogw_reader", writer, v2 ? 4 : 3])).rows[0];
+    check(info.ok);
     await c.query("COMMIT");
     check(connected(c));
-    return JSON.stringify(info);
+    return JSON.stringify({ ...info, v2 });
   } finally {
     c.release(true);
   }

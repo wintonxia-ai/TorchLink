@@ -1,3 +1,4 @@
+import { GatewayBackedKernelAdapter, type Publisher } from './kernel/gateway';
 import Fastify, { type FastifyInstance } from 'fastify';
 import cookie from '@fastify/cookie';
 import type { EscapeHatchProviderCard } from '@torchlink/core-sdk';
@@ -45,6 +46,7 @@ export interface CreateBffServerOptions {
   attachmentDownloadRateLimitPerMin?: number;
   /** V2.15 P1-2: Lease timeout (ms) for stale status_code=0 idempotency placeholders (default 120_000) */
   idempotencyInProgressTtlMs?: number;
+  publishMailbox?: Publisher;
   logger?: boolean;
 }
 
@@ -70,7 +72,7 @@ export async function createBffServer(
   options: CreateBffServerOptions = {},
 ): Promise<BffServerContext> {
   const store = options.store ?? new InMemoryTransactionalStore();
-  const kernel = options.kernel ?? new InMemoryStalwartAdapter();
+  const kernel = await GatewayBackedKernelAdapter(store, options.kernel ?? new InMemoryStalwartAdapter());
   const inboundMailNotifier =
     options.inboundMailNotifier instanceof InboundMailWebhookDispatcher
       ? options.inboundMailNotifier
@@ -195,6 +197,7 @@ export async function createBffServer(
   registerContactsRoutes(app, { store, security });
   registerEnterpriseRoutes(app, { store, security });
   registerBotRoutes(app, {
+    publishMailbox: options.publishMailbox,
     store,
     kernel,
     security,

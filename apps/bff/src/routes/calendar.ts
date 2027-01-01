@@ -1,3 +1,4 @@
+import { enforced, openBatch } from '../kernel/gateway';
 import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
@@ -1081,6 +1082,13 @@ export function registerCalendarRoutes(app: FastifyInstance, deps: CalendarRoute
     const req = parsed.data;
 
     // 3. Atomic V2.15 idempotency reservation with P1-2 beforeStaleTakeover self-healing replay
+    const from = (req.organizerEmail || auth.principal.mailboxAddress).trim().toLowerCase();
+    const delegated = ![auth.principal.mailboxAddress, auth.principal.corp_email].some(m => m?.toLowerCase() === from);
+    const bots = delegated ? (await store.listBots(auth.scope)).filter(b => b.record.mailbox.toLowerCase() === from && b.record.status === 'active') : [];
+    if (delegated && bots.length !== 1 && enforced(store)) return reply.code(403).send({ code: 'FORBIDDEN' });
+    const batch = await openBatch({ store, scope: auth.scope, user: auth.principal, session: request.cookies.tl_session, bot: bots[0] },
+      from, 'calendar', req, { legacy: parsedIdem.key, calendar: true }, reply);
+    if (reply.sent) return;
     const idemSlot = await acquireIdempotencySlot({
       store,
       scope: auth.scope,
@@ -1208,6 +1216,7 @@ export function registerCalendarRoutes(app: FastifyInstance, deps: CalendarRoute
       const invitationId = `calinv_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
 
       // 5. Transactional persistence with monotonic SEQUENCE enforcement
+      if (await batch?.calendar(icalUid, req.sequence, req.method, expectedDigest)) return;
       const createRes = await store.createCalendarInvitationTransactional({
         invitationId,
         tenantId: auth.scope.tenantId,
@@ -1266,8 +1275,9 @@ export function registerCalendarRoutes(app: FastifyInstance, deps: CalendarRoute
       }
 
       // 6. Per-attendee isolated iMIP MIME delivery (shared V2.16 core)
-      const { finalStatus, sentCount, identityNotFoundCount, deliveryUpdates } =
+      const { finalStatus, sentCount, identityNotFoundCount, deliveryUpdates, counts } =
         await deliverCalendarInvitationBatch({
+          batch, createdAt: nowIso,
           kernel,
           invitationId,
           icalUid,
@@ -1319,7 +1329,7 @@ export function registerCalendarRoutes(app: FastifyInstance, deps: CalendarRoute
           organizerEmail: orgRes.organizerEmail,
           attendeeCount: classifiedAttendees.length,
           sentCount,
-          failedCount: classifiedAttendees.length - sentCount,
+          ...counts,
           approvalRef: req.approvalRef ?? null,
         },
       });

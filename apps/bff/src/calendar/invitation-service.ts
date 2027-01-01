@@ -160,6 +160,8 @@ export async function classifyInvitationAttendees(
 }
 
 export interface DeliverCalendarInvitationBatchInput {
+  batch?: import('../kernel/gateway').Batch;
+  createdAt?: string;
   kernel: SelfHostedMailKernelAdapter;
   invitationId: string;
   icalUid: string;
@@ -181,6 +183,7 @@ export interface DeliverCalendarInvitationBatchInput {
 }
 
 export interface DeliverCalendarInvitationBatchResult {
+  counts: { failedCount: number; pendingCount: number };
   finalStatus: CalendarInvitationStatus;
   sentCount: number;
   identityNotFoundCount: number;
@@ -232,6 +235,7 @@ export async function deliverCalendarInvitationBatch(
 
   const orgDomain = organizerEmail.split('@')[1] || 'company.example';
   const deliveryUpdates: DeliverCalendarInvitationBatchResult['deliveryUpdates'] = [];
+  const messages: import('../kernel/types').KernelSubmitCalendarInvitationRequest[] = [];
   let sentCount = 0;
   let identityNotFoundCount = 0;
 
@@ -303,7 +307,8 @@ export async function deliverCalendarInvitationBatch(
       attendeeSummary: recipientAttendeeSummary,
     });
 
-    const kernelRes = await kernel.submitCalendarInvitationEmail({
+    if (input.createdAt) recipientIcs = recipientIcs.replace(/^DTSTAMP:.+$/m, 'DTSTAMP:' + input.createdAt.replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z'));
+    messages.push({
       actionId: `${invitationId}_${idx}`,
       mailboxAddress: organizerEmail,
       fromDisplay: organizerName,
@@ -320,6 +325,11 @@ export async function deliverCalendarInvitationBatch(
       rfc822MessageId,
     });
 
+  }
+  if (input.batch && !await input.batch.prepare(messages)) throw Error('BATCH_RESERVED');
+  for (const m of messages) {
+    const att = { email: m.to };
+    const kernelRes = await kernel.submitCalendarInvitationEmail(m);
     if (kernelRes.outcome === 'accepted') {
       sentCount += 1;
       deliveryUpdates.push({
@@ -334,15 +344,20 @@ export async function deliverCalendarInvitationBatch(
       }
       deliveryUpdates.push({
         attendeeEmail: att.email,
-        deliveryStatus: 'failed',
+        deliveryStatus: input.batch && kernelRes.outcome === 'in_flight_unknown' &&
+          kernelRes.rejectReason !== 'delivery_failed' ? 'pending' : 'failed',
         deliveryError: kernelRes.detail,
         rfcMessageId: kernelRes.rfc822MessageId,
       });
     }
   }
 
+  const counts = {
+    failedCount: deliveryUpdates.filter(a => a.deliveryStatus === 'failed').length,
+    pendingCount: deliveryUpdates.filter(a => a.deliveryStatus === 'pending').length,
+  };
   const finalStatus: CalendarInvitationStatus =
-    sentCount === classifiedAttendees.length
+    (input.batch ? input.batch.finish() : sentCount === classifiedAttendees.length)
       ? method === 'CANCEL'
         ? 'cancelled'
         : 'sent'
@@ -352,6 +367,7 @@ export async function deliverCalendarInvitationBatch(
 
   return {
     finalStatus,
+    counts,
     sentCount,
     identityNotFoundCount,
     deliveryUpdates,

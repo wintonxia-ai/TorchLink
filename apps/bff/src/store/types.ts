@@ -234,6 +234,7 @@ export interface IsolationScope {
 }
 
 export interface StoredDraftRecord {
+  consumeFrozen?: () => Promise<boolean>;
   draft: ComposeDraft;
   principalId?: string;
 }

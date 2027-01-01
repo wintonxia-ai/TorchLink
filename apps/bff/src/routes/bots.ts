@@ -46,7 +46,10 @@ import type { SelfHostedMailKernelAdapter } from '../kernel/types';
 import type { BffStore, BotEntity } from '../store/types';
 import { acquireIdempotencySlot } from '../utils/idempotency';
 
+import { enforced, registerBox, revokeSubject, type Publisher } from '../kernel/gateway';
+
 export interface BotsRouteDeps {
+  publishMailbox?: Publisher;
   store: BffStore;
   kernel: SelfHostedMailKernelAdapter;
   security: SecurityOptions;
@@ -595,6 +598,7 @@ export function registerBotRoutes(app: FastifyInstance, deps: BotsRouteDeps): vo
       }
 
       // Generate high-entropy internal mailbox secret strictly within BFF -> mail kernel boundary (NEVER returned/logged)
+      if (enforced(store) && !deps.publishMailbox) return reply.code(503).send({ code: 'UNAVAILABLE' });
       const internalMailboxSecret = crypto.randomBytes(32).toString('base64url');
       let provisioned: Awaited<ReturnType<SelfHostedMailKernelAdapter['provisionBotAccount']>>;
       try {
@@ -765,6 +769,7 @@ export function registerBotRoutes(app: FastifyInstance, deps: BotsRouteDeps): vo
       }
 
       const saved = commitResult.bot;
+      if (enforced(store)) await registerBox(saved, deps.publishMailbox, provisioned.fresh ? internalMailboxSecret : undefined);
       // V2.2: Automatically issue real Ed25519 X.509 certificate upon Bot approval
       const { stored: issuedCert, publicInfo: publicCert } = issueBotX509Certificate({
         botId: saved.record.id,
@@ -1142,6 +1147,11 @@ export function registerBotRoutes(app: FastifyInstance, deps: BotsRouteDeps): vo
         return reply.code(400).send({ code: 'HTTP_ERROR', message: '停用交接请求参数无效' });
       }
 
+      const revoke = () => revokeSubject(auth.scope, 'bot:' + targetEntity.record.id, targetEntity.record.mailbox);
+      if (enforced(store) && ['revoking', 'revoked'].includes(targetEntity.record.status)) {
+        if (!isApprovalManager(auth.principal)) return reply.code(403).send({ code: 'FORBIDDEN' });
+        return reply.send({ ogwConfirmed: await revoke() });
+      }
       const authorizationEndedAt = new Date().toISOString();
 
       // P1-1 (<10ms): Single atomic DB transaction transitions Bot -> 'revoking', bumps fencing_epoch,
@@ -1156,6 +1166,7 @@ export function registerBotRoutes(app: FastifyInstance, deps: BotsRouteDeps): vo
         return reply.code(404).send({ code: 'HTTP_ERROR', message: '未找到要停用的 Bot' });
       }
       const entity = atomicBegin.bot;
+      const ogwConfirmed = !enforced(store) || await revoke();
       const nextBotEpoch = atomicBegin.nextFencingEpoch;
       const revokedBindingTokenCount = atomicBegin.revokedBindingTokenCount;
       const revokedGatewayCredentialCount = atomicBegin.revokedGatewayCredentialCount;
@@ -1186,7 +1197,7 @@ export function registerBotRoutes(app: FastifyInstance, deps: BotsRouteDeps): vo
         detail: r.detail,
       }));
 
-      const hasUnconfirmed = revocations.some((c) => isRevocationUnconfirmed(c.state));
+      const hasUnconfirmed = !ogwConfirmed || revocations.some((c) => isRevocationUnconfirmed(c.state));
       const stoppedAt = authorizationEndedAt;
 
       entity.record.status = hasUnconfirmed ? 'revoking' : 'revoked';
@@ -1298,6 +1309,7 @@ export function registerBotRoutes(app: FastifyInstance, deps: BotsRouteDeps): vo
           revokedGatewayCredentialCount,
           revokedCertCount,
           clearedDelegations,
+          ogwConfirmed,
           hasUnconfirmedChannels: hasUnconfirmed,
           packageId: pkgId,
         },
@@ -1306,6 +1318,7 @@ export function registerBotRoutes(app: FastifyInstance, deps: BotsRouteDeps): vo
       const validatedHandover = HandoverRecordSchema.parse(handover);
       const stopPayload = {
         ...validatedHandover,
+        ...(enforced(store) ? { ogwConfirmed } : {}),
         overallRevocationStatus: hasUnconfirmed ? 'unknown_channels_pending' : 'all_confirmed',
         revocations: validatedHandover.revocations.map((ch) => ({
           ...ch,

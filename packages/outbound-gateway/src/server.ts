@@ -1,13 +1,14 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer } from "node:https";
 import type { PoolClient } from "pg";
-import { authorize, configure } from "./config.js";
-import { pool, probe } from "./database.js";
+import { authorize, type Config, configure, mailbox, type Principal, secret } from "./config.js";
+import { connected, pool, probe } from "./database.js";
 import { discover } from "./jmap.js";
-import { revoke } from "./ledger.js";
-import { lookup, lookupTool, tool } from "./lookup.js";
-import { check, Fault, failure, intent, key, object, parse } from "./protocol.js";
+import { revoke, revoked, write } from "./ledger.js";
+import { bindingRow, lookup, lookupTool, tool } from "./lookup.js";
+import { check, Fault, failure, intent, key, nonempty, object, parse } from "./protocol.js";
 import { reconcile } from "./reconcile.js";
+import { hash, richIntent } from "./rich.js";
 import { send } from "./send.js";
 
 async function json(req: IncomingMessage) {
@@ -17,8 +18,27 @@ async function json(req: IncomingMessage) {
     "UNSUPPORTED_MEDIA_TYPE",
   );
   const chunks: Buffer[] = [];
-  for await (const chunk of req) chunks.push(chunk);
+  let remaining = req.url?.startsWith("/v2/") ? 16777216 : Infinity;
+  for await (const chunk of req) {
+    remaining -= chunk.length;
+    check(remaining >= 0);
+    chunks.push(chunk);
+  }
   return parse(Buffer.concat(chunks));
+}
+
+function binding(config: Config, data: unknown, p?: Principal) {
+  object(data, "space_key caller_subject sender_address account_id identity_id credential_ref policy_id");
+  const { space_key: x, caller_subject: s, sender_address: f } = data;
+  const { account_id: accountId, identity_id: identityId, credential_ref: ref } = data;
+  key(x);
+  check(nonempty(s) && mailbox(f) && nonempty(identityId) && nonempty(accountId) && nonempty(ref));
+  check(ref === hash("TL-BOX/v2", [x, s, f]) && config.policies[ref]?.policy_id === data.policy_id, "FORBIDDEN");
+  if (p) {
+    check(x === p.space && s === p.caller_subject && f === p.box.sender_address, "FORBIDDEN");
+    check(hash("TL-BIND/v2", data) === p.claims?.bind_sha256, "FORBIDDEN");
+  }
+  return { sender_address: f, accountId, identityId, recipient: "", auth: secret(config, ref) };
 }
 
 async function start() {
@@ -33,11 +53,13 @@ async function start() {
     try {
       const signal = AbortSignal.timeout(2400);
       const [w, r] = await Promise.all([
-        probe(writer, true),
-        probe(reader, false),
+        probe(writer, true, config.domain),
+        probe(reader, false, config.domain),
+        config.domain && discover(config, binding(config, config.probe), signal),
         ...config.boxes.map((box) => discover(config, box, signal)),
       ]);
       check(w === r);
+      config.upgraded = JSON.parse(w).v2;
       if (!lease) {
         const lock = await writer.connect();
         try {
@@ -81,7 +103,7 @@ async function start() {
       if (url === "/health/live") return { status: 200, body: { live: true } };
       if (url === "/health/ready") {
         check(await health(), "UNAVAILABLE");
-        return { status: 200, body: { ready: true } };
+        return { status: 200, body: { ready: true, domain: config.domain } };
       }
       const action = /^\/v1\/outbound\/actions\/(by-id\/)?([^/]*)$/.exec(url);
       if (action) {
@@ -109,12 +131,43 @@ async function start() {
           serverInfo: { name: "outbound-gateway", version: "1.0.0" },
         });
     }
-    if (post && url === "/v1/outbound/send") {
+    if (post && url === "/v2/outbound/bindings") {
+      const data = await json(req);
+      const p = auth("bind");
+      check(ready && p.space, "UNAVAILABLE");
+      object(data);
+      const box = binding(config, data, p);
+      const store = (save: boolean) =>
+        write(writer, async (c) => {
+          check(!(await revoked(c, p)), "REVOKED");
+          const old = await bindingRow(c, p);
+          if (old) {
+            check(hash("TL-BIND/v2", old) === p.claims?.bind_sha256, "BINDING_CONFLICT");
+            return 200;
+          }
+          if (!save) return;
+          check(p.slot?.() === box.auth && p.exp > Date.now() / 1000, "UNAVAILABLE");
+          const sql = "insert into tl_ogw.v2_bindings select * from json_populate_record(null::tl_ogw.v2_bindings,$1)";
+          await c.query(sql, [data]);
+          return 201;
+        });
+      await store(false);
+      await discover(config, box, AbortSignal.timeout(2400)).catch(() => {
+        throw new Fault("UNAVAILABLE");
+      });
+      return { status: (await store(true)) ?? 503, body: { bound: true } };
+    }
+    if (post && (url === "/v1/outbound/send" || url === "/v2/outbound/send")) {
       const input = await json(req);
       const p = auth("send");
       check(ready, "UNAVAILABLE");
       const leader = lease;
-      return send(config, writer, p, intent(input, p.box), () => res.destroyed || !ready || leader !== lease);
+      check(!!p.space === url.startsWith("/v2/"), "FORBIDDEN");
+      const i = p.space ? richIntent(input, p.box.sender_address) : intent(input, p.box);
+      if (p.space)
+        check(i.effect_key === p.claims?.effect_key && i.intent_sha256 === p.claims?.intent_sha256, "FORBIDDEN");
+      const cancelled = () => res.destroyed || !ready || !leader || !connected(leader) || leader !== lease;
+      return send(config, writer, p, i, cancelled);
     }
     if (post && url === "/v1/outbound/revocations") {
       const input = await json(req);

@@ -18,7 +18,10 @@ export async function reconcile(config: Config, db: Pool, p: Principal, key: str
   if (a.state === "accepted") return { status: 200, body: dto(a) };
   if (a.state !== "reconcile_pending") throw new Fault("NOT_RECONCILABLE");
   const signal = AbortSignal.timeout(5000);
-  const proof = await prove(p.box, a, getLimit(p.box), (method, args) => evidence(config, p.box, method, args, signal));
+  if (p.slot) p.box.auth = p.slot();
+  const proof = await prove(p.box, a, getLimit(p.box) || 1, (method, args) =>
+    evidence(config, p.box, method, args, signal),
+  );
   const unresolved = (reason: Reason) => {
     if (reason === "CONFLICT") console.error("PROOF_CONFLICT");
     return write(db, (c) => cas(c, p, a, { state: "reconcile_pending", event: "unresolved", reason }));

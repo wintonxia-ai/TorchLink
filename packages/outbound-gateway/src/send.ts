@@ -4,16 +4,27 @@ import { type Config, current, type Principal } from "./config.js";
 import { CommitUnknown, connected } from "./database.js";
 import { prepare, receipt } from "./jmap.js";
 import { blocked, cas, read, register, reject, revoked, watch, write } from "./ledger.js";
-import { type Action, dto } from "./lookup.js";
+import { type Action, dto, view } from "./lookup.js";
 import { check, Fault, type Intent } from "./protocol.js";
 
-function result(a: Action) {
+function reply(p: Principal, a: Action, first = false, ids?: Record<string, string>) {
   if (a.state === "rejected") {
     const code = a.error_code;
     if (code === "REVOKED" || code === "PREP_FAILED" || code === "GUARD_FAILED") throw new Fault(code);
     throw new Fault("UNAVAILABLE");
   }
-  return { status: a.state === "accepted" ? 200 : 202, body: dto(a) };
+  const accepted = a.state === "accepted";
+  if (a.to_list && accepted) first = first && !!a.direct;
+  const body = a.to_list
+    ? {
+        ...view(a, p),
+        first,
+        rfc_message_id: a.rfc_message_id,
+        jmap_submission_id: a.jmap_submission_id,
+        uploaded_blob_ids: first && accepted ? (ids ?? {}) : {},
+      }
+    : dto(a);
+  return { status: accepted ? 200 : 202, body };
 }
 
 async function settle(db: Pool, p: Principal, a: Action, proof?: ReturnType<typeof receipt>) {
@@ -100,7 +111,8 @@ async function transmit(db: Pool, p: Principal, a: Action, wire: Channel, cancel
       check(performance.now() < end);
       let proof: ReturnType<typeof receipt>;
       try {
-        proof = receipt(payload, p.box, a.rfc_message_id);
+        proof = receipt(payload, p.box, a.rfc_message_id, wire.rich, wire.observed);
+        if (wire.rich) await wire.complete(a, proof, end);
       } catch (e) {
         console.error("RECEIPT_UNCONFIRMED");
         throw e;
@@ -118,7 +130,20 @@ async function transmit(db: Pool, p: Principal, a: Action, wire: Channel, cancel
   }
 }
 
+function permitted(p: Principal, i: Intent) {
+  if (!i.rich) return true;
+  const r = p.rule;
+  if (!r || (i.rich.bcc.length && r.bcc !== true)) return false;
+  return i.rich.recipients.every((address: string) => {
+    const domain = address.split("@")[1];
+    if (domain !== i.sender.split("@")[1] && r.external !== true) return false;
+    return r.allow.includes(address) || r.allow.includes(domain);
+  });
+}
+
 export async function send(config: Config, db: Pool, p: Principal, input: Intent, cancelled: () => boolean) {
+  const result = reply.bind(null, p);
+  check(permitted(p, input), "FORBIDDEN");
   const stop = watch(p);
   let wire: Channel | undefined;
   try {
@@ -132,6 +157,7 @@ export async function send(config: Config, db: Pool, p: Principal, input: Intent
     });
     if (!first.won) return result(first.action);
     try {
+      if (p.slot) p.box.auth = p.slot();
       wire = await prepare(config, p.box, input, first.action.rfc_message_id, stop.signal);
     } catch {
       console.error("PREPARATION_STOPPED");
@@ -142,10 +168,12 @@ export async function send(config: Config, db: Pool, p: Principal, input: Intent
     } catch (e) {
       if (!(e instanceof CommitUnknown)) throw e;
       const row = await write(db, (c) => read(c, p, input.effect_key));
-      return result(row.state === "claimed" ? await settle(db, p, row) : row);
+      return result(row.state === "claimed" ? await settle(db, p, row) : row, true);
     }
-    if (!claim.won || claim.action.state !== "claimed" || !wire) return result(claim.action);
-    return result(await transmit(db, p, claim.action, wire, () => cancelled() || stop.signal.aborted));
+    if (!claim.won || claim.action.state !== "claimed" || !wire) return result(claim.action, true);
+    const guard = () =>
+      cancelled() || stop.signal.aborted || (p.slot && p.slot() !== p.box.auth) || !permitted(p, input);
+    return result(await transmit(db, p, claim.action, wire, guard), true, wire.ids);
   } finally {
     stop.release();
     wire?.abort();

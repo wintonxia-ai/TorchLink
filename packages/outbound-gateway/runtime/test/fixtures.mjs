@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, fork } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -12,6 +12,13 @@ export const sender = "sender@test.example.com";
 export const receiver = "receiver@test.example.com";
 const api = "https://127.0.0.1:58443/jmap/";
 const hash = (data) => createHash("sha256").update(data).digest("hex");
+export function upgradeSql() {
+  const files = readdirSync("../migrations").filter((name) => /^002_.*\.sql$/.test(name));
+  assert.equal(files.length, 1);
+  const bytes = readFileSync(join("../migrations", files[0]));
+  assert.equal(hash(bytes), "df76e90ab29c4132599697585bb75a1dfa5b5e7d56127841a4fd5e1d8933183b");
+  return bytes.toString("utf8");
+}
 const keypair = generateKeyPairSync("ed25519");
 const grants = ["send", "lookup", "reconcile", "revoke:caller", "revoke:sender"].map((scope) => ({
   sub: "sandbox/a",
@@ -153,8 +160,16 @@ export async function fixture(writer, reader, mailEnv, run) {
   await new Promise((resolve) => server.listen(0, host, resolve));
   const { port } = server.address();
   await new Promise((resolve) => server.close(resolve));
+  const id = process.env.OGW_CASE;
+  const record = id && join(process.env.OGW_TEMP, id + ".jsonl");
+  if (record) {
+    assert(/^(?:[WS][1-4]|W3R)$/.test(id));
+    writeFileSync(record, "", { flag: "wx" });
+  }
   const env = {
     ...mailEnv,
+    ...(record ? { TEST_RECORD: record } : {}),
+    TEST_TARGETS: JSON.stringify([receiver]),
     OGW_WRITER_DSN: writer,
     OGW_READER_DSN: reader,
     OGW_GRANTS: JSON.stringify(grants),
@@ -186,7 +201,7 @@ export async function fixture(writer, reader, mailEnv, run) {
           id,
           port,
           path: endpoint,
-          header: scope ? token(scope) : undefined,
+          header: typeof scope === "function" ? scope() : scope ? token(scope) : undefined,
           body: payload === undefined ? undefined : JSON.stringify(payload),
         },
         (err) => {

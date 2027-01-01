@@ -59,6 +59,7 @@ import {
   resolveSafeAttachmentMimeType,
   sanitizeAttachmentMimeType,
 } from '../utils/attachment-security';
+import { openBatch, enforced, webState } from '../kernel/gateway';
 import { acquireIdempotencySlot, parseIdempotencyKeyHeader } from '../utils/idempotency';
 import {
   evaluateInboundMessageVerification,
@@ -1713,6 +1714,15 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
       };
       const actionId = request.params.actionId;
 
+      const frozen = await store.getFrozenApprovalByActionId(auth.scope, actionId);
+      if (enforced(store) && !frozen) return reply.code(403).send({ code: 'FORBIDDEN' });
+      if (frozen && enforced(store) && frozen.principalId !== auth.principal.principal_id) return reply.code(404).send({ code: 'NOT_FOUND' });
+      const bot = frozen?.botId ? await store.getBot(auth.scope, frozen.botId) : null;
+      if (frozen?.senderMode === 'bot' && !bot && enforced(store)) return reply.code(403).send({ code: 'REVOKED' });
+      const batch = frozen && await openBatch({ store, scope: auth.scope, user: auth.principal, bot: bot ?? undefined, session: request.cookies.tl_session },
+        frozen.freeze.bindingSnapshot.mailboxAddress, 'web', payload, { web: actionId, legacy: effectiveIdempotencyKey, draft: frozen.draftId }, reply);
+      if (reply.sent) return;
+      if (batch && frozen?.attachments.length) return reply.code(400).send({ code: 'MISSING_BYTES' });
       const idem = headerIdempotencyKey
         ? await acquireIdempotencySlot({
             store,
@@ -1910,13 +1920,13 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
             ? sanitizeSenderDisplayName(botEntity.record.name, senderMailbox)
             : realPrincipalName ?? (cleanPrincipalName !== '企业成员' ? cleanPrincipalName : '');
 
-        const rfc822MessageId = buildDeterministicMessageId(
+        let rfc822MessageId = buildDeterministicMessageId(
           approval.freeze.actionId,
           senderMailbox,
         );
 
         // 6. Submit to Self-Hosted Stalwart Kernel via JMAP (STRICTLY 0 AUTO-RETRIES)
-        const kernelRes = await kernel.submitEmail({
+        const message = {
           actionId: approval.freeze.actionId,
           mailboxAddress: senderMailbox,
           fromDisplay: rfc5322FromDisplay,
@@ -1926,7 +1936,16 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
           bodyText: approval.body,
           attachments: approval.attachments,
           rfc822MessageId,
-        });
+        };
+        const source = batch && approval.draftId ? await store.getDraftRecord(auth.scope, approval.draftId) : null;
+        const owner = source && source.draft.senderMode === approval.senderMode && source.draft.botId === approval.botId;
+        const d = source?.draft;
+        const same = d && d.subject === message.subject && d.body === message.bodyText && !d.bodyHtml && !d.quotedText && !d.perVendorOverrides &&
+          d.to.trim().toLowerCase() === message.to && (d.cc ?? '').trim().toLowerCase() === (message.cc ?? []).join(',');
+        const consume = owner && same && await canPrincipalAccessDraft(store, auth, source) ? source.consumeFrozen : undefined;
+        if (batch && !await batch.prepare([message])) return;
+        const kernelRes = await kernel.submitEmail(message);
+        rfc822MessageId = kernelRes.rfc822MessageId;
 
         if (kernelRes.outcome === 'rejected') {
           await store.voidFrozenApproval(auth.scope, approval.freeze.actionId);
@@ -1956,7 +1975,7 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
           );
         }
 
-        const isUnknown = kernelRes.outcome === 'in_flight_unknown';
+        const isUnknown = batch ? !batch.finish() : kernelRes.outcome === 'in_flight_unknown';
         const newThreadId = `m_sent_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
         const nowIso = new Date().toISOString();
 
@@ -1972,7 +1991,7 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
           state: isUnknown ? 'in_flight_unknown' : 'accepted_by_provider',
           idempotencyKey: payload.idempotency_key,
           createdAt: nowIso,
-          statusDetail: isUnknown ? IN_FLIGHT_UNKNOWN_HONEST_NOTICE : kernelRes.detail,
+          statusDetail: isUnknown ? IN_FLIGHT_UNKNOWN_HONEST_NOTICE + (batch ? kernelRes.detail : '') : kernelRes.detail,
           requiresNewApprovalOnNotSent: isUnknown,
         };
 
@@ -1989,6 +2008,7 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
           autoRetryCount: 0,
         });
 
+        if (batch && isUnknown) return reply.code(202).send({ actions: [action], createdThreads: [], blocked: true, message: action.statusDetail });
         const newThread: MailThread = {
           id: newThreadId,
           folder: 'sent',
@@ -2048,7 +2068,9 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
 
         await store.saveMailThread(auth.scope, newThread);
         if (approval.draftId) {
-          await store.deleteDraft(auth.scope, approval.draftId);
+          if (batch) {
+            if (!await consume?.()) action.statusDetail = kernelRes.detail + ' 草稿消费未确认，请按原键人工核查，勿重发';
+          } else await store.deleteDraft(auth.scope, approval.draftId);
         }
 
         await store.appendAuditEvent({
@@ -2131,7 +2153,7 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
           actions: [action],
           createdThreads: [newThread],
           blocked: false,
-          message: isUnknown ? IN_FLIGHT_UNKNOWN_HONEST_NOTICE : '邮件已提交，自建邮局内核已受理',
+          message: batch ? action.statusDetail : isUnknown ? IN_FLIGHT_UNKNOWN_HONEST_NOTICE : '邮件已提交，自建邮局内核已受理',
         });
         await idem.claim?.complete(200, sendResponse);
         return reply.code(200).send(sendResponse);
@@ -2209,6 +2231,14 @@ export function registerMailRoutes(app: FastifyInstance, deps: MailRouteDeps): v
         });
       }
 
+      if (!/^<tl-act-/.test(outbox.rfc822MessageId) && store.backend === 'postgres') {
+        const { state, notice } = await webState(store, auth.scope, actionId, auth.principal.principal_id);
+        if (!['accepted', 'rejected'].includes(state)) return reply.code(202).send({ action: outbox.action });
+        outbox.action.state = state === 'accepted' ? 'accepted_by_provider' : 'reconciled_not_sent';
+        outbox.action.statusDetail = notice + ' 请按原键人工核查，勿重发';
+        await store.saveOutboxAction(outbox);
+        return reply.send({ action: outbox.action, oldApprovalTokenVoided: false, requiresNewApproval: state === 'rejected', message: outbox.action.statusDetail });
+      }
       let reconcileMailbox = auth.principal.mailboxAddress;
       if (outbox.action.senderMode === 'bot' && outbox.action.botId) {
         const bot = await store.getBot(auth.scope, outbox.action.botId);

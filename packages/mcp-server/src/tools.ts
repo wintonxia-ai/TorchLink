@@ -178,11 +178,13 @@ export class LocalAttachmentError extends Error {
 export interface McpToolDefinition {
   name: string;
   description: string;
+  annotations?: { readOnlyHint: boolean };
   inputSchema: Record<string, unknown>;
 }
 
 export interface McpToolCallResult {
   content: Array<{ type: 'text'; text: string }>;
+  structuredContent?: Record<string, unknown>;
   isError?: boolean;
 }
 
@@ -341,6 +343,7 @@ export const TORCHLINK_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        effect_key: { type: 'string', pattern: '^[0-9a-f]{64}$' },
         to: {
           type: 'array',
           items: { type: 'string' },
@@ -842,6 +845,18 @@ export const TORCHLINK_MCP_TOOLS: McpToolDefinition[] = [
       },
       required: ['invitationId'],
       additionalProperties: false,
+    },
+  },
+  {
+    name: 'torchlink_lookup_action',
+    description: '按唯一效果键或动作 ID 读取外发状态。',
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: 'object', additionalProperties: false, oneOf: [{ required: ['effect_key'] }, { required: ['action_id'] }],
+      properties: {
+        effect_key: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+        action_id: { type: 'string', pattern: '^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$' },
+      },
     },
   },
 ];
@@ -2106,7 +2121,21 @@ export async function dispatchToolCall(
         };
       }
 
+      case 'torchlink_lookup_action': {
+        const bad = (code: string) => ({ isError: true, content: [{ type: 'text' as const, text: JSON.stringify({ code, message: code, retryable: code === 'UNAVAILABLE' }) }] });
+        const validEffect = typeof args.effect_key === 'string' && /^[a-f0-9]{64}$/.test(args.effect_key);
+        const validId = typeof args.action_id === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(args.action_id);
+        if (Object.keys(args).length !== 1 || !(validEffect || validId)) return bad('INVALID_REQUEST');
+        try {
+          const { result } = await client.execute('lookup_action', args);
+          if (!result) return bad('UNAVAILABLE');
+          return { structuredContent: result, content: [{ type: 'text', text: JSON.stringify(result) }] };
+        } catch (e) { return bad(e instanceof GatewayHttpError && e.errorCode || 'UNAVAILABLE') }
+      }
       case 'torchlink_send_email': {
+        const effect_key = args.effect_key;
+        if ('bcc' in args || (effect_key !== undefined && (typeof effect_key !== 'string' || !/^[0-9a-f]{64}$/.test(effect_key))))
+          throw new InvalidToolParamsError('Invalid outbound parameters');
         const draftId = readOptionalString(args, 'draftId')?.trim() || undefined;
         const templateId = readOptionalString(args, 'templateId')?.trim() || undefined;
         // V2.21: Allow omitting to/subject/bodyText when draftId is provided (server backfills from draft);
@@ -2129,6 +2158,7 @@ export async function dispatchToolCall(
         );
 
         const res = await client.execute('send_email', {
+          ...(effect_key ? { effect_key } : {}),
           ...(to !== undefined ? { to } : {}),
           ...(cc ? { cc } : {}),
           ...(subject !== undefined ? { subject } : {}),
@@ -2173,6 +2203,7 @@ export async function dispatchToolCall(
 
         // P1-3: Surface partial recipient rejections honestly (never mask as full success!)
         const resultObj = (res.result ?? res) as Record<string, unknown>;
+        if (resultObj.notice) return { content: [{ type: 'text', text: JSON.stringify(resultObj) }], isError: true };
         if (resultObj.deliveryStatus === 'partial_rejected') {
           return {
             content: [

@@ -19,7 +19,7 @@ async function role(dsn, sql, success) {
   }
 }
 
-export async function bootCases(admin, env, port) {
+export async function bootCases(admin, env, port, upgraded = false) {
   const roles = await admin.query("select rolname,rolcanlogin from pg_roles where rolname=any($1) order by 1", [
     ["tl_ogw_owner", "tl_ogw_reader", "tl_ogw_writer"],
   ]);
@@ -28,7 +28,7 @@ export async function bootCases(admin, env, port) {
     [false, true, true],
   );
   const tables = await admin.query("select count(*) from pg_tables where schemaname='tl_ogw'");
-  assert.equal(tables.rows[0].count, "3");
+  assert.equal(tables.rows[0].count, upgraded ? "4" : "3");
   const select = "select * from tl_ogw.outbound_actions limit 0";
   const insert = "insert into tl_ogw.revocations(target_kind,target_value) values('caller_subject','test')";
   const update = "update tl_ogw.outbound_actions set error_code=null where false";
@@ -40,7 +40,7 @@ export async function bootCases(admin, env, port) {
     for (const sql of denied) states.push(await role(dsn, sql, false));
     console.log("acl", roleName, states.join(","));
   };
-  console.log("schema tables=3 login(owner,reader,writer)=false,true,true");
+  console.log("schema tables=" + tables.rows[0].count + " login(owner,reader,writer)=false,true,true");
   await verify("READER", [select], [insert, update, del, "truncate tl_ogw.audit_events"]);
   await verify(
     "WRITER",
@@ -84,6 +84,23 @@ export async function bootCases(admin, env, port) {
       await launch(env, port, label, "");
     } finally {
       await admin.query(repair.replace("DB", admin.database));
+    }
+  }
+  if (upgraded) {
+    await verify(
+      "READER",
+      [],
+      [
+        "update tl_ogw.v2_bindings set policy_id=null where false",
+        "insert into tl_ogw.v2_bindings default values",
+        "update tl_ogw.outbound_actions set to_list=null where false",
+      ],
+    );
+    await admin.query("grant update(policy_id) on tl_ogw.v2_bindings to tl_ogw_reader");
+    try {
+      await launch(env, port, "v2_column", "");
+    } finally {
+      await admin.query("revoke update(policy_id) on tl_ogw.v2_bindings from tl_ogw_reader");
     }
   }
   await launch(env, port, "sim_pg17", "wrongVersion");

@@ -745,6 +745,7 @@ export class StalwartKernelAdapter implements SelfHostedMailKernelAdapter {
   }
 
   async submitEmail(request: KernelSubmitEmailRequest): Promise<KernelSubmitEmailResult> {
+    if (process.env.TORCHLINK_OGW_MODE === 'enforce') throw Error('Direct submission disabled');
     // V2.21 P0-2: Fail-closed header injection gate BEFORE any session/blob/JMAP call
     if (!isValidMailSubject(request.subject)) {
       return {
@@ -1137,6 +1138,7 @@ export class StalwartKernelAdapter implements SelfHostedMailKernelAdapter {
   async submitCalendarInvitationEmail(
     request: KernelSubmitCalendarInvitationRequest,
   ): Promise<KernelSubmitEmailResult> {
+    if (process.env.TORCHLINK_OGW_MODE === 'enforce') throw Error('Direct submission disabled');
     let session: CachedJmapSession;
     try {
       session = await this.discoverJmapSession(request.mailboxAddress);
@@ -2394,6 +2396,7 @@ export class StalwartKernelAdapter implements SelfHostedMailKernelAdapter {
       this.registerRuntimeMailboxAuth(params.mailboxAddress, accountName, params.internalSecret);
     }
     return {
+      fresh: true,
       stalwartAccountId: accountName,
       provisionedMailbox: params.mailboxAddress,
       credentialSlotId: `slot_${accountName}`,

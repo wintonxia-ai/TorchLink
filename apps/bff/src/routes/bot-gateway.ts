@@ -178,7 +178,9 @@ const EMAIL_ADDRESS_REGEX =
 const BOT_HIGH_RISK_COMMITMENT_REGEX =
   /(留货|排产|先留两台|锁货|确认下单|正式下单|同意留货|立即打款|安排打款|打款确认|变更收款账号|修改收款账号|修改银行账号|更改打款账户|变更收款账户|立即转账|签署正式合同|承诺发货|锁定库存)/;
 
+import { enforced, lookupAction, openBatch } from '../kernel/gateway';
 const SUPPORTED_GATEWAY_ACTIONS = [
+  'lookup_action',
   'whoami',
   'get_bot_profile',
   'list_threads',
@@ -238,6 +240,7 @@ const BotGatewayAttachmentInputSchema = z.object({
 const ContactGroupFilterSchema = z.enum(['all', 'vendor', 'external', 'internal_bot', 'bot']);
 
 const BotGatewayExecuteBodySchema = z.object({
+  bcc: z.never().optional(),
   // Optional in Per-Bot credential mode (where credential is authoritative); required in legacy shared-secret mode
   botId: z.string().min(1).optional(),
   fencingEpoch: z.number().int().positive().optional(),
@@ -283,6 +286,9 @@ const BotGatewayExecuteBodySchema = z.object({
       organizerName: z.string().optional(),
       previewDigest: z.string().trim().min(1).optional(),
       idempotencyKey: z.string().optional(),
+      effect_key: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+      action_id: z.string().optional(),
+      bcc: z.never().optional(),
       approvalRef: z.string().trim().max(128).nullable().optional(),
       status: z.enum(['preview', 'sent', 'partial_failed', 'cancelled', 'failed']).optional(),
       syncReplies: z.boolean().optional(),
@@ -1175,6 +1181,8 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
     '/api/v1/internal/bot-gateway/execute',
     { bodyLimit: BOT_GATEWAY_BODY_LIMIT_BYTES },
     async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      let credential: string | undefined;
     const perBotRawCredential = extractPerBotCredentialHeader(request);
 
     let entity: BotEntity;
@@ -1197,6 +1205,8 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         });
       }
       if (cred.revokedAt) {
+          if (enforced(store) && (await store.getBot(cred, cred.botId))?.record.status !== 'active')
+            return reply.code(403).send({ code: 'REVOKED' });
         return reply.code(401).send({
           code: '401_UNAUTHENTICATED',
           blockedBy: 'bot_credential_revoked',
@@ -1270,6 +1280,8 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         });
       }
 
+        if (parsed.data.action === 'lookup_action') return lookupAction(entity, (request.body as { params: unknown }).params, reply);
+        credential = tokenSha256;
       await store
         .touchBotGatewayCredentialLastUsed(cred.credentialId, new Date().toISOString())
         .catch(() => {});
@@ -1326,6 +1338,11 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
     }
 
     const { action, params } = parsed.data;
+      if (action === 'lookup_action') return reply.code(403).send({ code: 'FORBIDDEN' });
+      if (authMode === 'shared_secret' && enforced(store) && ['tenantId', 'legalEntityId', 'projectId'].some(k => {
+        const field = k as 'tenantId' | 'legalEntityId' | 'projectId';
+        return parsed.data[field] !== entity[field];
+      })) return reply.code(403).send({ code: 'FORBIDDEN' });
     const isSendAction =
       action === 'send_email' || action === 'reply_thread' || action === 'send_reply';
     if (!isSendAction && params?.attachments && params.attachments.length > 0) {
@@ -1343,6 +1360,7 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
     };
 
     // 1. whoami / get_bot_profile
+      const sender = { store, scope: botScope, bot: entity, credential };
     if (action === 'whoami' || action === 'get_bot_profile') {
       const enterpriseProfile = await store
         .getEnterpriseProfile(botScope.tenantId, botScope.legalEntityId)
@@ -2107,6 +2125,11 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
     // 5. send_email / reply_thread / send_reply (real kernelAdapter.submitEmail + draftId atomic lock & strict backfill + fail-closed risk guardrail)
     if (action === 'send_email' || action === 'reply_thread' || action === 'send_reply') {
       // V2.21 P1-4: Acquire atomic in-process draft send lock synchronously BEFORE first await
+        const h = parseIdempotencyKeyHeader(request), b = validateIdempotencyKeyValue(params?.idempotencyKey);
+        if (!h.ok || !b.ok || (h.key && b.key && h.key !== b.key)) return reply.code(400).send({ code: 'INVALID_REQUEST' });
+        const batch = await openBatch(sender, entity.record.mailbox, action, params ?? {},
+          { effect: params?.effect_key, legacy: h.key ?? b.key, draft: params?.draftId }, reply);
+        if (reply.sent) return;
       const draftSendLockKey = params?.draftId
         ? `${botScope.tenantId}::${botScope.legalEntityId}::${botScope.projectId}::${params.draftId}`
         : null;
@@ -2124,6 +2147,7 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
       try {
       // V2.21 P1-4: Whenever draftId is explicitly provided, fail-closed 404 if missing or 403 if not owned (NEVER silently send!)
       let sourceDraft: ComposeDraft | null = null;
+          let consume: StoredDraftRecord['consumeFrozen'];
       if (params?.draftId) {
         const existingRecord = await store.getDraftRecord(botScope, params.draftId);
         if (!existingRecord) {
@@ -2141,6 +2165,9 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           });
         }
         sourceDraft = existingRecord.draft;
+            if (!params.templateId && !params.replyToThreadId && !params.to && !params.cc && !params.attachments &&
+              params.subject === undefined && params.bodyText === undefined && params.bodyHtml === undefined)
+              consume = existingRecord.consumeFrozen;
       }
 
       const effectiveToInput = params?.to !== undefined ? params.to : sourceDraft?.to;
@@ -2509,11 +2536,10 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
       }> = [];
 
       // Submit through real SelfHostedMailKernelAdapter using strictly THIS Bot's own mailboxAddress
-      for (let idx = 0; idx < toParsed.emails.length; idx += 1) {
-        const recipient = toParsed.emails[idx]!;
+          const messages = toParsed.emails.map((recipient, idx) => {
         const actionId = `${actionBaseId}_${idx}`;
         const rfc822MessageId = buildDeterministicMessageId(actionId, fromMailbox);
-        const kernelRes = await kernel.submitEmail({
+            return {
           actionId,
           mailboxAddress: fromMailbox,
           fromDisplay: senderDisplay,
@@ -2527,8 +2553,15 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           rfc822MessageId,
           ...(inReplyToHeader ? { inReplyTo: inReplyToHeader } : {}),
           ...(referencesHeader.length > 0 ? { references: referencesHeader } : {}),
-        });
+            };
+          });
+          if (batch && !await batch.prepare(messages)) return;
+          for (const m of messages) {
+            const kernelRes = await kernel.submitEmail(m);
+            const { rfc822MessageId, effect_key } = kernelRes;
+            const recipient = m.to;
         submissions.push({
+              ...effect_key && { effect_key },
           to: recipient,
           outcome: kernelRes.outcome,
           rfc822MessageId,
@@ -2558,6 +2591,14 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
 
       const publicSubmissions = submissions.map(({ uploadedAttachmentBlobIds: _omit, ...rest }) => rest);
 
+          if (batch && !batch.finish()) {
+            return reply.code(202).send({
+              result: {
+                submissions: publicSubmissions, deliveryStatus: 'in_flight_unknown',
+                notice: (sourceDraft ? '保留草稿，' : '') + '请按原键人工核查，勿重发'
+              }
+            });
+          }
       if (allRejected) {
         await store.appendAuditEvent({
           scope: botScope,
@@ -2709,8 +2750,11 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         await store.saveMailThread(botScope, newThread);
       }
 
+          let draftIdConsumed = null;
       if (params?.draftId && !hasPartialRejection) {
-        await store.deleteDraft(botScope, params.draftId);
+            if (!batch) await store.deleteDraft(botScope, params.draftId);
+            if (!batch || await consume?.()) draftIdConsumed = params.draftId;
+            else primarySub.detail += ' 草稿消费未确认，请按原键人工核查，勿重发';
       }
 
       const deliveryStatus = hasPartialRejection
@@ -2745,7 +2789,7 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
           submissions: publicSubmissions,
           inReplyTo: inReplyToHeader ?? null,
           references: referencesHeader,
-          draftIdConsumed: params?.draftId && !hasPartialRejection ? params.draftId : null,
+              draftIdConsumed,
           templateId: params?.templateId ?? null,
           attachments: auditAttachmentsSummary,
         },
@@ -4077,6 +4121,8 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
       }
 
       // Acquire atomic BFF-wide idempotency slot (internal_idempotency_keys) with beforeStaleTakeover self-healing replay
+        const batch = await openBatch(sender, organizerEmail, action, params ?? {}, { calendar: true, legacy: effectiveIdempotencyKey }, reply);
+        if (reply.sent) return;
       const confirmRouteKey = `POST:/api/v1/internal/bot-gateway/execute#confirm_calendar_invitation:${entity.record.id}`;
       const idempotencyBodySnapshot = {
         mode: params?.mode ?? 'create',
@@ -4317,6 +4363,7 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         const invitationId = `calinv_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
 
         // Transactional persistence with monotonic SEQUENCE enforcement (reusing 008 calendar_invitations)
+          if (await batch?.calendar(resolved.icalUid, resolved.sequence, resolved.method, expectedDigest)) return;
         const createRes = await store.createCalendarInvitationTransactional({
           invitationId,
           tenantId: botScope.tenantId,
@@ -4376,8 +4423,9 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
         }
 
         // Deliver real RFC 5545/6047 multipart/alternative + text/calendar MIME emails via shared V2.16 core
-        const { finalStatus, sentCount, identityNotFoundCount, deliveryUpdates } =
+          const { finalStatus, sentCount, identityNotFoundCount, deliveryUpdates, counts } =
           await deliverCalendarInvitationBatch({
+              batch, createdAt: nowIso,
             kernel,
             invitationId,
             icalUid: resolved.icalUid,
@@ -4436,7 +4484,7 @@ export function registerBotGatewayRoutes(app: FastifyInstance, deps: BotGatewayR
             internalAttendeeCount,
             externalAttendeeCount,
             sentCount,
-            failedCount: classifiedAttendees.length - sentCount,
+              ...counts,
           },
         });
 

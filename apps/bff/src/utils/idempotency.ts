@@ -52,6 +52,7 @@ export function validateIdempotencyKeyValue(raw: unknown): ParsedIdempotencyKeyR
   }
   const trimmed = raw.trim();
   if (
+    trimmed.startsWith('ogw:') ||
     trimmed.length === 0 ||
     trimmed.length > MAX_IDEMPOTENCY_KEY_LENGTH ||
     !SAFE_VISIBLE_ASCII_RE.test(trimmed)
