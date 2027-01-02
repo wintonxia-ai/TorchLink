@@ -57,14 +57,26 @@ function openRoot(options: Options, archive?: Archive) {
     return path
   }
   function read(dir: string, name: string) {
+    const bytes = readStable(dir, name)
+    check(bytes)
+    return bytes
+  }
+  function readStable(dir: string, name: string) {
     const path = locate(dir, name)
     const prior = inspect(path, false)
     const fd = fs.openSync(path, "r")
     try {
       const start = fs.fstatSync(fd, { bigint: true })
       check(identity(start) === prior && start.nlink === 1n)
-      const bytes = fs.readFileSync(fd)
-      check(start.size === BigInt(bytes.length) && identity(fs.fstatSync(fd, { bigint: true })) === prior)
+      let bytes: Buffer | undefined
+      try {
+        bytes = fs.readFileSync(fd)
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code
+        if (dir !== originals || !code || !["EACCES", "EPERM", "EIO", "EBUSY"].includes(code)) throw err
+      }
+      check(identity(fs.fstatSync(fd, { bigint: true })) === prior)
+      check(bytes === undefined || start.size === BigInt(bytes.length))
       check(inspect(locate(dir, name), false) === prior)
       return bytes
     } finally {
@@ -128,11 +140,9 @@ function openRoot(options: Options, archive?: Archive) {
         if (pair[1] !== missing) hash = preserve(stored(pair[1]))
       } else {
         const path = locate(originals, file)
-        try {
-          if (fs.lstatSync(path, { throwIfNoEntry: false })) hash = preserve(read(originals, file))
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException).code
-          if (!code || !["EACCES", "EPERM", "EIO", "ENOENT", "EBUSY"].includes(code)) throw err
+        if (fs.lstatSync(path, { throwIfNoEntry: false })) {
+          const bytes = readStable(originals, file)
+          if (bytes !== undefined) hash = preserve(bytes)
         }
       }
       observed.set(anchor, hash)

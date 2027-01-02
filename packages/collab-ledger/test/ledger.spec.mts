@@ -82,7 +82,7 @@ function fixture() {
     policy: config, proofs: { origin: [], documents: [] }, rows: [], hashes: [], pin: ""
   }
   let state = empty(config)
-  function apply(e: Event, whitespace = "", role = e.fromSeat) {
+  function apply(e: Event, whitespace = "", role = e.fromSeat, absent = false) {
     const seq = batch.rows.length + 1
     const subject = role.toLowerCase()
     const message = { ...row, senderEmail: address(role), seq, attachments: [{ ...attachment, data: encode(J(e) + whitespace) }] }
@@ -96,6 +96,7 @@ function fixture() {
     }
     const plan = prepare(state, batch, seq)
     const measures = new Map(batch.proofs.documents.map(d => [d.anchorCommitOrMsgId, d.sha256]))
+    if (absent) measures.set(anchorCommitOrMsgId, "MISSING")
     const failure = plan.claim && !plan.old ? evidence(plan.claim, batch.proofs, measures) : undefined
     state = reduce(state, plan, failure, true)
     return state.journal[seq - 1].result
@@ -355,4 +356,159 @@ test("two pending seats and an unrelated hard lock survive selective confirmatio
   assert.deepEqual(book().alerts.map(a => a.code), ["KEY_CONFLICT"])
   assert.equal(book().locks.size, 1)
   assert.equal(view().tables.T1[1].lock, "AWAITING_AUDIT_HALT")
+})
+
+type Trial = ReturnType<typeof scheduled>
+function missingDefect(run: Trial, n: number) {
+  const e: Event = {
+    ...feature, table: "T4", objectId: "BUG-20270102-009", revision: rev, action: "DEFECT_OPENED",
+    fromSeat: "LEAD", anchorCommitOrMsgId: "git:" + "e".repeat(40), sha256: H("absent"),
+    payload: { rel: rel + n, source: "T", severity: "P0", blocking: true, owner: "lead", fixer: "biz" }
+  }
+  assert.equal(run.apply(e, "", "LEAD", true), "HALTED")
+  assert.equal(run.book().facts.some(f => f.event.objectId === e.objectId), false)
+  assert.equal(run.book().alerts.at(-1)?.code, "ORIGINAL_MISSING")
+}
+
+function passTwoAndRecord(run: Trial) {
+  for (const [i, seat] of seats.slice(0, 2).entries()) {
+    run.send("T5", rel + 1, "ACCEPTANCE_SIGNED", seat, { acceptanceId: ids[i], verdict: "PASS" })
+  }
+  const vote = {
+    signer: "qa", fromSeat: "QA", timestamp, anchorCommitOrMsgId: "git:" + "b".repeat(40),
+    sha256: H("original"), acceptanceId: ids[2], verdict: "PASS"
+  }
+  const { sha256, anchorCommitOrMsgId } = vote
+  const { sha256: oldHash, anchorCommitOrMsgId: oldAnchor, ...parent } = feature
+  const body = {
+    ...parent, table: "T5", objectId: rel + 1, revision: rev, action: "ACCEPTANCE_SIGNED",
+    fromSeat: "QA", payload: { acceptanceId: ids[2], verdict: "PASS" }
+  }
+  run.batch.proofs.documents.push({ sha256, anchorCommitOrMsgId, subject: "qa", statement: H(J(["qa", body])) })
+  run.send("T5", rel + 1, "SURROGATE_RECORDED", "LEAD", { vote }, "HALTED")
+  const receipt = run.book().facts.at(-1)?.event.anchorCommitOrMsgId
+  assert(receipt)
+  return { vote, receipt }
+}
+
+test("same revision missing defect preserves valid votes, tasks and exact readback", () => {
+  function episode() {
+    const run = scheduled()
+    const payload = passTwoAndRecord(run)
+    missingDefect(run, 1)
+    function inspect(pending: boolean) {
+      const state = run.view()
+      const { T2, T3, T4, T5 } = state.tables
+      assert.equal(state.verification, "HALTED")
+      assert.equal(T2[0].status, "AWAITING_ACCEPTANCE")
+      assert(T3[0].valid && !T3[0].lock)
+      assert.equal(T4.length, 0)
+      assert(T5[0].valid && !T5[0].lock)
+      assert.equal(T5[0].status, "PENDING")
+      assert.deepEqual(T5[0].todo, pending ? ["READBACK_CONFIRMED"] : [])
+      assert.deepEqual(T5[0].slots?.map(s => s.votes), [1, 1, pending ? 0 : 1])
+      assert.deepEqual(T5[0].slots?.map(s => s.verdict), ["PASS", "PASS", pending ? "READBACK_PENDING" : "PASS"])
+      const index = Object.values(state.index)
+      assert.equal(index.filter(i => i.lock).length, 1)
+      assert.equal(index.find(i => i.lock)?.target, J(["T4", "BUG-20270102-009", rev]))
+      for (const s of T5[0].slots ?? []) assert(index.some(i => i.seq === s.seq && !i.lock))
+      for (const output of Object.values(render(state))) {
+        const text = output.replaceAll("\\", "")
+        const todo = text.split("阻断缺陷与退回")[0]
+        const slots = text.split("待三岗并行验收")[1].split("异常停线待验")[0]
+        assert.equal(todo.includes("READBACK_CONFIRMED"), pending)
+        assert(!todo.includes("RELEASE_APPROVED"))
+        assert(slots.includes("BIZ PASS") && slots.includes("UX PASS"))
+        assert(slots.includes(pending ? "QA READBACK_PENDING 零票" : "QA PASS"))
+        assert.equal(slots.split("零票").length, pending ? 2 : 1)
+        assert(text.includes("BUG-20270102-009") && text.includes("ORIGINAL_MISSING"))
+        assert(text.includes("AWAITING_ACCEPTANCE"))
+      }
+      return J([state, render(state)])
+    }
+    const before = inspect(true)
+    run.send("T5", rel + 1, "READBACK_CONFIRMED", "QA", payload)
+    assert.deepEqual(run.book().alerts.map(a => a.code), ["ORIGINAL_MISSING"])
+    const after = inspect(false)
+    const restored = new Map(run.batch.proofs.documents.map(d => [d.anchorCommitOrMsgId, d.sha256]))
+    const book = recheck(run.book(), run.batch, restored)
+    const state = project(book, "run", "head", true)
+    assert.equal(J([state, render(state)]), after)
+    run.send("T5", rel + 1, "RELEASE_APPROVED", "APPROVER", {}, "REJECTED")
+    const next = {
+      ...feature, table: "T2", objectId: q, revision: q + "-v2", action: "ISSUED",
+      anchorCommitOrMsgId: "git:" + "f".repeat(40), payload: { feature: feature.objectId }
+    }
+    assert.equal(run.apply(next), "REJECTED")
+    return [before, after]
+  }
+  assert.deepEqual(episode(), episode())
+})
+
+test("a real submission dependency halts the affected release and its pending task", () => {
+  const run = scheduled()
+  passTwoAndRecord(run)
+  const measures = new Map(run.batch.proofs.documents.map(d => [d.anchorCommitOrMsgId, d.sha256]))
+  const submission = run.book().facts.find(f => f.event.action === "ENGINEERING_SUBMITTED")
+  assert(submission)
+  measures.set(submission.event.anchorCommitOrMsgId, "MISSING")
+  const halted = recheck(run.book(), run.batch, measures)
+  const state = project(halted, "run", "head", true)
+  const release = state.tables.T5[0]
+  assert.equal(state.tables.T3[0].valid, false)
+  assert.equal(release.lock, "AWAITING_AUDIT_HALT")
+  assert.deepEqual(release.slots?.map(s => s.votes), [0, 0, 0])
+  assert.deepEqual(release.todo, [])
+  for (const item of Object.values(state.index).filter(i => JSON.parse(i.target)[0] === "T5")) {
+    assert.equal(item.lock, release.lock)
+  }
+  for (const output of Object.values(render(state))) {
+    const text = output.replaceAll("\\", "")
+    assert(!text.split("阻断缺陷与退回")[0].includes("READBACK_CONFIRMED"))
+    assert.equal(text.split("待三岗并行验收")[1].split("异常停线待验")[0].split("零票").length, 4)
+  }
+  measures.set(submission.event.anchorCommitOrMsgId, submission.event.sha256)
+  assert.deepEqual(project(recheck(halted, run.batch, measures), "run", "head", true), state)
+})
+
+test("a missing sibling blocks strong closure but permits ordinary closure", () => {
+  const run = scheduled()
+  const ordinary = "BUG-20270102-002"
+  for (const id of [ordinary, bug]) {
+    run.send("T4", id, "DEFECT_OPENED", "LEAD", {
+      rel: rel + 1, source: "T", severity: id === bug ? "P1" : "P2", blocking: false, owner: "lead", fixer: "biz"
+    })
+  }
+  run.lock(2)
+  for (const id of [ordinary, bug]) {
+    run.send("T4", id, "READY_FOR_RETEST", "BIZ", { rel: rel + 2 })
+    run.send("T4", id, "RETESTED", "QA", { rel: rel + 2, verdict: "PASS" })
+  }
+  for (const [i, seat] of seats.entries()) {
+    run.send("T5", rel + 2, "ACCEPTANCE_SIGNED", seat, { acceptanceId: ids[i], verdict: "PASS" })
+  }
+  assert(run.view().tables.T4[0].todo.includes("CLOSE_BLOCKER"))
+  missingDefect(run, 2)
+  const { T4, T5 } = run.view().tables
+  assert.deepEqual(T4[0].todo, [])
+  assert.deepEqual(T4[1].todo, ["CLOSE_DEFECT"])
+  assert.deepEqual(T5[1].slots?.map(s => s.votes), [1, 1, 1])
+  run.send("T4", bug, "CLOSE_BLOCKER", "QA", { rel: rel + 2, passIds: ids }, "REJECTED")
+  run.send("T4", ordinary, "CLOSE_DEFECT", "QA", { rel: rel + 2 })
+})
+
+test("a later missing defect suspends an existing pointer while preserving votes", () => {
+  const run = scheduled()
+  const payload = passTwoAndRecord(run)
+  run.send("T5", rel + 1, "READBACK_CONFIRMED", "QA", payload)
+  run.send("T5", rel + 1, "RELEASE_APPROVED", "APPROVER", {})
+  run.send("T1", feature.objectId, "FEATURE_EFFECTIVE", "PRODUCT", { effectiveVersion: rel + 1 })
+  assert.equal(run.view().tables.T1.at(-1)?.valid, true)
+  missingDefect(run, 1)
+  const { T1, T2, T5 } = run.view().tables
+  assert.equal(T1.at(-1)?.valid, false)
+  assert.equal(T2[0].status, "AWAITING_ACCEPTANCE")
+  assert.equal(T5[0].status, "PENDING")
+  assert.deepEqual(T5[0].slots?.map(s => s.votes), [1, 1, 1])
+  for (const output of Object.values(render(run.view()))) assert(output.includes("历史指针"))
 })

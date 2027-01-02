@@ -31,13 +31,16 @@ export function project(book: Book, run: string, auditHead: string, verify: bool
     const rel = release(group, table === "T5" ? objectId : current ?? "")
     const pointer = own.filter(x => x.seq <= first.seq && action(x) === "FEATURE_EFFECTIVE").at(-1)
     const suspended = pointer && !effectiveApproval(book, required(pointer.event.payload.effectiveVersion))
-    const halted = locks.has(first.target) || (table !== "T1" && frozen(book, r))
+    const halted = locks.has(first.target)
+    const releasable = rel.green && !frozen(book, r)
     const active = table === "T1" ? own.at(-1) === first : onObject(facts, group[0].event.objectId).at(-1)?.event.revision === r
-    const accepted = rel.green && !defects(group).some(strong) && !halted
+    const accepted = releasable && !defects(group).some(strong)
     const versionActive = table !== "T5" || current === objectId
     let status = action(required(entries.at(-1)))
     const todo: string[] = []
     function task(role: string, op: string) {
+      if (table === "T4" && latest && locks.has(latest.target)) return
+      if ([...keys.values()].some(f => f.event.objectId === objectId && locks.has(f.target))) return
       if (active && versionActive && !halted && owns(role)) todo.push(op)
     }
     if (table === "T2") {
@@ -61,10 +64,10 @@ export function project(book: Book, run: string, auditHead: string, verify: bool
         }
       }
       if (status === "PASS" && !strong(first)) task(last.user.subject, "CLOSE_DEFECT")
-      if (status === "PASS" && strong(first) && rel.green) task("QA", "CLOSE_BLOCKER")
+      if (status === "PASS" && strong(first) && releasable) task("QA", "CLOSE_BLOCKER")
     }
     if (table === "T5") {
-      status = rel.failed ? "FAIL" : rel.returned ? "RETURNED" : rel.green ? "PASS" : "PENDING"
+      status = rel.failed ? "FAIL" : rel.returned ? "RETURNED" : releasable ? "PASS" : "PENDING"
       if (rel.approval && accepted) status = "APPROVED"
       else if (accepted && !policy.is_drill) task("APPROVER", "RELEASE_APPROVED")
       for (const f of rel.pending) task(required(f.event.payload.vote).signer, "READBACK_CONFIRMED")
@@ -75,7 +78,7 @@ export function project(book: Book, run: string, auditHead: string, verify: bool
     const invalidRelease = table === "T5" && (rel.failed || rel.returned)
     const slots = table === "T5" ? rel.slots.map((f, i) => ({
       votes: f && !waiting(f) && !halted ? 1 : 0,
-      lock: f && waiting(f) ? "AWAITING_AUDIT_HALT" : undefined,
+      lock: f && (waiting(f) || halted) ? "AWAITING_AUDIT_HALT" : undefined,
       seat: seats[i], seq: f?.seq, acceptanceId: f && ballot(f).acceptanceId,
       verdict: !f ? "EMPTY" : waiting(f) ? "READBACK_PENDING" : ballot(f).verdict
     })) : undefined
