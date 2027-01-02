@@ -897,7 +897,7 @@ export class ResendInboundClient {
           created: payload.created_at,
           from: rawFrom,
           excluded: Object.keys(headersMap).some(key =>
-            /^(x-(auto|loop|failed-recipients|torchlink|internal|system)|resent-|feedback-id)/i.test(key),
+            /^(x-(auto|loop|failed-recipients|torchlink|internal|system)|resent-|feedback-id.+)/i.test(key),
           ),
           returnPath: payload.return_path,
         },

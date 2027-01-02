@@ -19,6 +19,7 @@ import { createBffServer } from '../src/server.ts';
 import { PgBffStore } from '../src/store/pg-store.ts';
 import { WebhookStore } from '../src/store/bot-inbound-webhooks.ts';
 import { BotInbound } from '../src/webhooks/bot-inbound.ts';
+import { ResendInboundClient } from '../src/webhooks/resend-inbound-client.ts';
 import { Deadline, target } from '../src/webhooks/inbound-target.ts';
 import { TorchLinkGatewayClient, dispatchToolCall } from '../../../packages/mcp-server/src/index.ts';
 
@@ -413,6 +414,7 @@ const mail = async (app, opts={}) => {
   const id = challenge();
   const ts = String(Math.floor(Date.now()/1000) + (opts.offset ?? 0));
   const sig = createHmac('sha256',signer).update(id + '.' + ts + '.' + body).digest('base64');
+  if (opts.envelope) Object.assign(opts.envelope,{ body, ts, sig });
   trace.enter = now();
   const res = await app.inject({
     method:'POST',url:route,payload:body + (opts.bad ? ' ' : ''),
@@ -446,6 +448,174 @@ async function positive(server, opts={}) {
     T1:mark.enter, T2:mark.commit, release:mark.release, offer:mark.offer,
     start:starts.get(out.p), T3:first, firstByte:posts[n].measured, T4:mark.done, recorded:mark.recorded, mcp:true });
   return out;
+}
+
+// Synthetic sent history only. A reference may find it, the inbound Message-ID must not match it.
+async function sentHistory(ownerId, outbox = false) {
+  const suffix = `${Date.now()}_${random().slice(0,6)}`;
+  const thread = `m_bot_sent_${suffix}`;
+  const rfc = `<sent-${suffix}@message.example.test>`;
+  const msg = { id:`msg_bot_${suffix}`, outgoing:true, senderEmail:box, rfcMessageId:rfc, bodyText:'old' };
+  await sql(`INSERT INTO mail_threads (thread_id,tenant_id,legal_entity_id,project_id,mailbox_id,folder,
+      from_name,from_email,time_label,subject,snippet,verification_level,verify_label,bot_id,
+      labels_json,messages_json,security_details_json)
+    VALUES ($1,$2,$3,$4,'mbx_default','sent','Sender',$5,'old',$1,'old','E2','sent',$6,
+      '[{"id":"tag-bot-sent"}]',$7,'{}')`, [thread,...scope,box,ownerId,JSON.stringify([msg])]);
+  if (outbox) {
+    await sql(`INSERT INTO approval_snapshots (approval_id,action_id,tenant_id,legal_entity_id,project_id,
+        principal_id,mailbox_address,sender_mode,bot_id,fencing_epoch,recipient_email,subject,body_digest,
+        attachments_digest,quoted_digest,isolated_thread_scope,binding_digest,frozen_payload_json,expires_at)
+      VALUES ($1,$1,$2,$3,$4,'manager',$5,'bot',$6,1,$5,'old','a','b','c',$1,'d','{}',now())`,
+      [thread,...scope,box,ownerId]);
+    await sql(`INSERT INTO mail_send_outbox (action_id,approval_id,idempotency_key,tenant_id,legal_entity_id,
+        project_id,thread_id,recipient_email,subject,sender_display,sender_mode,bot_id,fencing_epoch,
+        state,rfc822_message_id,status_detail)
+      VALUES ($1,$1,$1,$2,$3,$4,$1,$5,'old','Bot','bot',$6,1,'accepted_by_provider',$7,'fixture')`,
+      [thread,...scope,box,ownerId,rfc]);
+  } else {
+    await sql(`INSERT INTO mail_messages (message_id,thread_id,tenant_id,legal_entity_id,project_id,
+        rfc822_message_id,outgoing,sender_display,sender_email,time_label,sent_at_iso,body_text)
+      VALUES ($1,$2,$3,$4,$5,$6,true,'Bot',$7,'old',now()-interval '1 day','old')`,
+      [msg.id,thread,...scope,rfc,box]);
+  }
+  return { thread, rfc };
+}
+
+async function feedbackMatrix(a, b, main, second) {
+  const value = '1:fixture:example:AmazonSES';
+  const exact = { 'Feedback-ID':value };
+  const start = posts.length;
+  const prior = await count();
+  const providers = new Set();
+  const drainedBoth = () => waitFor(() => [main,second].every(d => !d.active.size && !d.pending.size), 'feedback drain',4200);
+  const read = ResendInboundClient.prototype.fetchReceivedEmail;
+  let parsed;
+  ResendInboundClient.prototype.fetchReceivedEmail = async function(id) {
+    parsed = await read.call(this,id);
+    return parsed;
+  };
+  async function check(label, order, headers, { send=false, excluded=false, denied=false, email={}, data, eventTime, thread }={}) {
+    const p = challenge();
+    assert(!providers.has(p));
+    providers.add(p);
+    const before = posts.length, at = samples.length, seen = pulls, queued = offers.length;
+    const envelope = {};
+    const opts = { p, data, eventTime, email:{ headers,...email }, envelope };
+    const out = await mail(a.app,opts);
+    await drainedBoth();
+    const { messageId, threadId, ingested, matchStrategy } = out.value;
+    assert.equal(messageId,`msg_in_${hex([...scope,p,out.id].join(':')).slice(0,12)}`);
+    assert(ingested && parsed.emailId===p && pulls===seen+1);
+    assert.deepEqual(Object.keys(parsed.rawHeaders),Object.keys(headers).map(h=>h.toLowerCase()));
+    if (thread) {
+      assert(out.value.merged && matchStrategy==='rfc_message_id');
+      assert.equal(threadId,thread);
+    }
+    const msg = receipts.get(messageId);
+    assert(msg.inserted===1 && msg.commit<=msg.release);
+    const stored = () => scalar(`SELECT count(*)::int FROM mail_messages m
+      JOIN inbound_webhook_events e ON e.matched_message_id=m.message_id AND e.matched_thread_id=m.thread_id
+      WHERE m.message_id=$1 AND m.thread_id=$2 AND NOT m.outgoing AND m.body_text=$3
+        AND e.provider_email_id=$4 AND e.status='ingested' AND e.svix_id=$5`,
+      [messageId,threadId,`body ${p}`,p,out.id]);
+    assert.equal(await stored(),1);
+    const actual = posts.length-before;
+    const stages = samples.slice(at);
+    const keys = () => scalar("SELECT count(*)::int FROM internal_idempotency_keys WHERE route_key='mail.inbound' AND request_hash=$1",
+      [hash(['resend',p,bot])]);
+    const keysBefore = await keys();
+    const duplicate = await b.app.inject({ method:'POST',url:route,payload:envelope.body,headers:{
+      'content-type':'application/json','svix-id':out.id,'svix-timestamp':envelope.ts,'svix-signature':`v1,${envelope.sig}`,
+    }});
+    assert(duplicate.statusCode===200 && duplicate.json().duplicate);
+    await drainedBoth();
+    const same = posts.length-before-actual;
+    const repeat = await mail(b.app,{p,data,email:inbound.get(p),eventTime:eventTime ?? out.time});
+    assert(repeat.id!==out.id && repeat.value.duplicate);
+    await drainedBoth();
+    const replay = posts.length-before-actual-same;
+    const offered = offers.length-queued;
+    const mark = snapshots.get(p);
+    const wire = posts[before];
+    const payload = wire ? Object.keys(wire.event).length : 0;
+    report('feedback',{ label,order,seq:providers.size,stored:await stored(),excluded:parsed.original.excluded,
+      offered,commit:msg.commit,release:msg.release,offer:msg.offer,claim:stages[0]?.outcome,
+      actual,payload,keys:keysBefore,same,replay,matchStrategy,first:wire?.first,
+      offerAt:mark?.offer,start:starts.get(p),done:mark?.done,status:stages.at(-1)?.targetStatus });
+    assert.equal(parsed.original.excluded,excluded);
+    assert.equal(offered,Number(send || denied));
+    if (offered) {
+      assert(offers[queued].provider===p && msg.release<=msg.offer && msg.offer<=stages[0].start);
+    }
+    if (denied) {
+      assert.equal(stages[0].outcome,409);
+      assert(stages[0].sql.some(q=>q.kind==='visibility' && q.rows===0));
+    }
+    if (send) {
+      assert(peerOK && wire.measured && wire.addressed);
+      assert(mark.offer<=starts.get(p) && starts.get(p)<=wire.first && wire.first<=mark.done);
+      assert.deepEqual(Object.keys(wire.event).sort(),six);
+      assert.deepEqual(wire.event,{event:'mail.inbound',botId:bot,threadId,messageId,
+        receivedAtIso:out.time,deliveryId:delivery(p)});
+      assert.equal(stages.at(-1).targetStatus,204);
+    }
+    assert.equal(actual,Number(send));
+    assert.equal(keysBefore,actual);
+    assert.equal(await keys(),actual);
+    assert.equal(same,0);
+    assert.equal(replay,0);
+    assert.equal(pulls,seen+1);
+    assert.equal(await stored(),1);
+  }
+
+  try {
+    await check('absent','only',{}, {send:true});
+    await check('exact','only',exact,{send:true});
+    await check('mixed','only',{'FeEdBaCk-Id':value},{send:true});
+    const old = await sentHistory(bot);
+    await check('reply','reference',{...exact,'In-Reply-To':old.rfc,References:old.rfc},
+      {send:true,thread:old.thread,email:{message_id:'<reply@message.example.test>'}});
+    await check('suffix','only',{'Feedback-ID-Extra':value},{excluded:true});
+    const stale = await scalar("SELECT enabled_from - interval '1 second' FROM bot_inbound_webhooks WHERE bot_id=$1",[bot]);
+    assert(Date.now()-stale.getTime()<300000);
+    for (const order of ['before','after']) {
+      const pair = (label,h,opts) => check(label,order,order==='before'?{...exact,...h}:{...h,...exact},opts);
+      for (const name of ['X-Auto-Response-Suppress','X-Autoreply','X-Loop','X-Failed-Recipients',
+        'X-Torchlink-Trace','X-Internal-Forward','X-System-Notice','Resent-From','Feedback-ID-Extra']) {
+        await pair(name,{[name]:'fixture'},{excluded:true});
+      }
+      for (const v of ['auto-replied','auto-generated','auto-notified']) await pair(v,{'Auto-Submitted':v});
+      for (const v of ['auto','bulk','junk','list']) await pair(v,{Precedence:v});
+      for (const v of ['delivery-status','feedback-report','disposition-notification']) {
+        await pair(v,{'Content-Type':`multipart/report; report-type=${v}`});
+      }
+      await pair('null-path',{'Return-Path':'<>'});
+      await pair('empty-path',{'Return-Path':''});
+      const neutral = { 'MIME-Version':'1.0' };
+      await pair('envelope-path',neutral,{email:{return_path:''}});
+      await pair('self',neutral,{email:{from:box}});
+      await pair('internal',neutral,{email:{from:'manager@staff.example.test'},denied:true});
+      await pair('ambiguous',neutral,{email:{to:[box,'other@inbox.example.test']}});
+      const unknown = await sentHistory(null);
+      await pair('unowned',{'In-Reply-To':unknown.rfc},{thread:unknown.thread});
+      for (const outbox of [false,true]) {
+        const sent = await sentHistory(bot,outbox);
+        // Normalized equality while preserving the distinct inbound row under the raw unique constraint.
+        await pair(outbox?'outbox-rfc':'outgoing-rfc',{'Message-ID':sent.rfc.toUpperCase()},{denied:true});
+      }
+      await pair('watermark',neutral,{email:{created_at:stale.toISOString()},denied:true});
+      await pair('watermark-event',neutral,{eventTime:stale.toISOString(),denied:true});
+      await pair('watermark-data',neutral,{data:{created_at:stale.toISOString()},denied:true});
+    }
+    await drainedBoth();
+    const delivered = posts.length-start, keys = await count()-prior;
+    assert.equal(delivered,4);
+    assert.equal(keys,4);
+    report('feedbackTotals',{cases:providers.size,delivered,keys,active:main.active.size+second.active.size,
+      pending:main.pending.size+second.pending.size});
+  } finally {
+    ResendInboundClient.prototype.fetchReceivedEmail = read;
+  }
 }
 
 async function exercise(receiving) {
@@ -592,6 +762,7 @@ async function exercise(receiving) {
   await idle();
   assert.equal(posts.length,beforeNegative+1);
   report('excluded',{ cases:negatives.length+4, unexpected:0, delayedFinalize:1, reply:true });
+  await feedbackMatrix(a,b,main,second);
 
   faulty = 'capture';
   const captured = await mail(a.app);
