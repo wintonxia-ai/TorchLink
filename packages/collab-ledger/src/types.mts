@@ -42,7 +42,7 @@ export type Book = {
   policy: Policy, facts: Fact[], keys: Map<string, Fact>, locks: Set<string>
   journal: RecordLine[], alerts: Alert[]
 }
-export type Measure = (anchor: string) => string
+export type Observations = ReadonlyMap<string, string>
 export type Batch = { policy: Policy, proofs: Proofs, rows: Buffer[], hashes: string[], pin: string }
 export type Pairs = [string, string][]
 export type Segment = [string, string, string[], string, boolean, Pairs]

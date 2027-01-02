@@ -1,6 +1,9 @@
 import { required, seats, tables as names, type Book, type Fact } from "./types.mjs"
 import { H } from "./proof.mjs"
-import { action, ballot, closed, defects, frozen, lastChange, onObject, release, revision, strong, version, waiting } from "./transitions.mjs"
+import {
+  action, ballot, closed, defects, effectiveApproval, frozen, lastChange,
+  onObject, release, revision, strong, version, waiting
+} from "./transitions.mjs"
 
 function history(f: Fact) {
   const { name, vote, receipt, ...fields } = f.event.payload
@@ -27,10 +30,8 @@ export function project(book: Book, run: string, auditHead: string, verify: bool
     const current = latest?.event.objectId
     const rel = release(group, table === "T5" ? objectId : current ?? "")
     const pointer = own.filter(x => x.seq <= first.seq && action(x) === "FEATURE_EFFECTIVE").at(-1)
-    const approved = pointer && release(facts, required(pointer.event.payload.effectiveVersion)).approval
-    const suspended = approved && (frozen(book, approved.event.revision) ||
-      defects(revision(facts, approved.event.revision)).some(strong))
-    const halted = locks.has(first.target) || suspended || (table !== "T1" && frozen(book, r))
+    const suspended = pointer && !effectiveApproval(book, required(pointer.event.payload.effectiveVersion))
+    const halted = locks.has(first.target) || (table !== "T1" && frozen(book, r))
     const active = table === "T1" ? own.at(-1) === first : onObject(facts, group[0].event.objectId).at(-1)?.event.revision === r
     const accepted = rel.green && !defects(group).some(strong) && !halted
     const versionActive = table !== "T5" || current === objectId
@@ -68,14 +69,21 @@ export function project(book: Book, run: string, auditHead: string, verify: bool
       else if (accepted && !policy.is_drill) task("APPROVER", "RELEASE_APPROVED")
       for (const f of rel.pending) task(required(f.event.payload.vote).signer, "READBACK_CONFIRMED")
     }
+    const paused = table === "T5" && rel.pending.length
+      ? ["ISSUED", "RELEASE_LOCKED", "CLOSE_BLOCKER", "RELEASE_APPROVED"]
+      : []
+    const invalidRelease = table === "T5" && (rel.failed || rel.returned)
     const slots = table === "T5" ? rel.slots.map((f, i) => ({
+      votes: f && !waiting(f) && !halted ? 1 : 0,
+      lock: f && waiting(f) ? "AWAITING_AUDIT_HALT" : undefined,
       seat: seats[i], seq: f?.seq, acceptanceId: f && ballot(f).acceptanceId,
       verdict: !f ? "EMPTY" : waiting(f) ? "READBACK_PENDING" : ballot(f).verdict
     })) : undefined
     return {
       objectId, revision: r, status, todo: [...new Set(todo)], slots, history: entries.map(history),
-      valid: !halted && !rel.pending.length && active && versionActive,
-      lock: halted || rel.pending.length ? "AWAITING_AUDIT_HALT" : undefined,
+      valid: active && versionActive && !halted && !suspended && !invalidRelease,
+      lock: halted ? "AWAITING_AUDIT_HALT" : undefined,
+      paused,
       effectiveVersion: pointer?.event.payload.effectiveVersion, blocking: table === "T4" && strong(first),
       veto: table === "T5" && rel.failed, returned: table === "T5" && rel.returned
     }

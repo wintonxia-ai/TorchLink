@@ -4,7 +4,7 @@ import { extract, readJson } from "../src/parse.mjs"
 import { H, J, evidence } from "../src/proof.mjs"
 import { validate } from "../src/validate.mjs"
 import { policy } from "../src/identity.mjs"
-import { empty, prepare, reduce } from "../src/reduce.mjs"
+import { empty, prepare, reduce, recheck } from "../src/reduce.mjs"
 import { receiptValid } from "../src/transitions.mjs"
 import { project } from "../src/project.mjs"
 import { render } from "../src/render.mjs"
@@ -95,13 +95,14 @@ function fixture() {
       batch.proofs.documents.push({ anchorCommitOrMsgId, subject, sha256, statement })
     }
     const plan = prepare(state, batch, seq)
-    const failure = plan.claim && !plan.old ? evidence(plan.claim, batch.proofs, () => sha256) : undefined
+    const measures = new Map(batch.proofs.documents.map(d => [d.anchorCommitOrMsgId, d.sha256]))
+    const failure = plan.claim && !plan.old ? evidence(plan.claim, batch.proofs, measures) : undefined
     state = reduce(state, plan, failure, true)
     return state.journal[seq - 1].result
   }
   function send(table: string, objectId: string, action: string, fromSeat: string, payload: Payload, wanted = "APPLIED") {
     const sha256 = H(String(batch.rows.length))
-    const revision = table === "T1" ? "v2" : rev
+    const revision = table === "T1" ? "v" + (state.facts.filter(f => f.event.table === "T1").length + 1) : rev
     const e = { ...feature, table, objectId, action, fromSeat, payload, revision, sha256, anchorCommitOrMsgId: "git:" + sha256.slice(0, 40) }
     assert.equal(apply(e), wanted, action)
   }
@@ -112,7 +113,7 @@ function fixture() {
     const payload = n === 1 ? { build } : { build, prevVersion: rel + (n - 1) }
     send("T5", rel + n, "RELEASE_LOCKED", "LEAD", payload)
   }
-  return { apply, send, lock, view: () => project(state, "run", "head", true) }
+  return { apply, send, lock, batch, book: () => state, view: () => project(state, "run", "head", true) }
 }
 test("same key retains conflict, ignores an unauthorized sender", () => {
   const { apply, view } = fixture()
@@ -169,3 +170,189 @@ for (const order of orders) {
     })
   }
 }
+
+function scheduled() {
+  const run = fixture()
+  assert.equal(run.apply(feature), "APPLIED")
+  run.send("T2", q, "ISSUED", "PRODUCT", { feature: feature.objectId })
+  run.send("T2", q, "TAKEN", "LEAD", {})
+  run.send("T2", q, "SCHEDULED", "LEAD", { due: "20270102" })
+  run.lock(1)
+  return run
+}
+
+test("a returned release never regains its effective pointer", () => {
+  function trace() {
+    const { send, lock, view, book, batch } = scheduled()
+    function approve(n: number) {
+      send("T5", rel + n, "RELEASE_APPROVED", "APPROVER", {})
+    }
+    function point(n: number, wanted = "APPLIED") {
+      send("T1", feature.objectId, "FEATURE_EFFECTIVE", "PRODUCT", { effectiveVersion: rel + n }, wanted)
+    }
+    function pass(n: number) {
+      const passIds = ids.map(id => id.slice(0, -2) + n + id.at(-1))
+      for (const [i, seat] of seats.entries()) {
+        send("T5", rel + n, "ACCEPTANCE_SIGNED", seat, { acceptanceId: passIds[i], verdict: "PASS" })
+      }
+      return passIds
+    }
+    function historical() {
+      const state = view()
+      const { T1, T5 } = JSON.parse(J(state)).tables
+      assert.equal(T1.at(-1).valid, false)
+      assert.equal(T1.at(-1).effectiveVersion, rel + 1)
+      assert.equal(T5[0].returned, true)
+      assert.equal(T5[0].valid, false)
+      assert(T5[0].history.some((h: { action: string }) => h.action === "RELEASE_APPROVED"))
+      for (const board of Object.values(render(state))) {
+        assert(board.includes("历史指针"))
+        assert(!board.includes("生效版"))
+        assert(board.includes("RETURNED"))
+      }
+    }
+    pass(1)
+    approve(1)
+    point(1)
+    assert.equal(view().tables.T1.at(-1)?.valid, true)
+    send("T4", bug, "DEFECT_OPENED", "LEAD", {
+      rel: rel + 1, severity: "P0", blocking: true, source: "T", owner: "lead", fixer: "biz"
+    })
+    historical()
+    lock(2)
+    send("T4", bug, "READY_FOR_RETEST", "BIZ", { rel: rel + 2 })
+    send("T4", bug, "RETESTED", "UX", { rel: rel + 2, verdict: "PASS" })
+    const passIds = pass(2)
+    send("T4", bug, "CLOSE_BLOCKER", "QA", { rel: rel + 2, passIds })
+    historical()
+    send("T1", feature.objectId, "FEATURE_RENAMED", "PRODUCT", { name: "next" })
+    historical()
+    point(1, "REJECTED")
+    point(2, "REJECTED")
+    approve(2)
+    historical()
+    point(2)
+    point(2, "REJECTED")
+    assert.equal(view().tables.T1.at(-1)?.valid, true)
+    assert.equal(view().tables.T1.at(-1)?.effectiveVersion, rel + 2)
+    const obs = new Map(batch.proofs.documents.map(d => [d.anchorCommitOrMsgId, d.sha256]))
+    const second = book().facts.filter(f => f.event.action === "RELEASE_APPROVED")[1]
+    obs.set(second.event.anchorCommitOrMsgId, "MISSING")
+    const locked = project(recheck(book(), batch, obs), "run", "head", true)
+    assert.equal(locked.tables.T1.at(-1)?.valid, false)
+    return J([view(), render(view()), locked, render(locked)])
+  }
+  assert.equal(trace(), trace())
+})
+
+test("a pending receipt pauses only its seat and dependent actions", () => {
+  const { send, view, batch, book } = scheduled()
+  const vote: Vote = {
+    signer: "qa", fromSeat: "QA", timestamp, anchorCommitOrMsgId: "git:" + "b".repeat(40),
+    sha256: H("ticket"), acceptanceId: ids[2], verdict: "PASS"
+  }
+  const { sha256, anchorCommitOrMsgId } = vote
+  const event = {
+    ...feature, table: "T5", objectId: rel + 1, revision: rev, action: "ACCEPTANCE_SIGNED",
+    fromSeat: "QA", payload: { acceptanceId: ids[2], verdict: "PASS" }
+  }
+  const { sha256: ignoredHash, anchorCommitOrMsgId: ignoredAnchor, ...body } = event
+  batch.proofs.documents.push({ sha256, anchorCommitOrMsgId, subject: "qa", statement: H(J(["qa", body])) })
+  send("T5", rel + 1, "SURROGATE_RECORDED", "LEAD", { vote }, "HALTED")
+  const receipt = book().facts.at(-1)?.event.anchorCommitOrMsgId
+  assert(receipt)
+  send("T4", bug, "DEFECT_OPENED", "LEAD", {
+    rel: rel + 1, severity: "P2", blocking: false, source: "T", owner: "lead", fixer: "biz"
+  })
+  for (const [i, seat] of seats.slice(0, 2).entries()) {
+    send("T5", rel + 1, "ACCEPTANCE_SIGNED", seat, { acceptanceId: ids[i], verdict: "PASS" })
+  }
+  send("T3", task + 2, "TASK_OPENED", "LEAD", { name: "next" })
+  const build = "2".repeat(40)
+  send("T3", task + 2, "ENGINEERING_SUBMITTED", "LEAD", { build })
+  send("T5", rel + 2, "RELEASE_LOCKED", "LEAD", { build, prevVersion: rel + 1 }, "REJECTED")
+  send("T5", rel + 1, "RELEASE_APPROVED", "APPROVER", {}, "REJECTED")
+  const pending = view()
+  const { T2, T3, T4, T5 } = pending.tables
+  assert(T2.every(x => x.valid) && T3.every(x => x.valid) && T4[0].valid)
+  assert.equal(T4[0].lock, undefined)
+  assert(T4[0].todo.includes("FIX_REQUIRED"))
+  assert.deepEqual(T5[0].slots?.map(v => v.votes), [1, 1, 0])
+  assert.equal(T5[0].lock, undefined)
+  assert.equal(T5[0].slots?.[2].verdict, "READBACK_PENDING")
+  assert(T5[0].paused.includes("RELEASE_APPROVED") && T5[0].paused.includes("RELEASE_LOCKED"))
+  for (const board of Object.values(render(pending))) {
+    const text = board.replaceAll("\\", "")
+    assert(text.includes("QA READBACK_PENDING 零票"))
+    assert(text.includes("RELEASE_LOCKED") && text.includes("RELEASE_APPROVED"))
+    assert(text.split("阻断缺陷与退回")[0].includes(bug))
+    assert(!text.split("异常停线待验")[1].split("T1　功能")[0].includes(bug))
+  }
+  send("T5", rel + 1, "READBACK_CONFIRMED", "UX", { vote, receipt }, "REJECTED")
+  send("T5", rel + 1, "READBACK_CONFIRMED", "QA", { vote, receipt: anchorCommitOrMsgId }, "REJECTED")
+  const [waiting, ...refusals] = view().alerts
+  assert.equal(waiting.code, "READBACK_PENDING")
+  assert.equal(refusals.length, 4)
+  assert(refusals.every(a => a.target === "DOMAIN"))
+  send("T5", rel + 1, "READBACK_CONFIRMED", "QA", { vote, receipt })
+  assert.equal(book().alerts.length, 0)
+  assert.deepEqual(view().alerts, refusals)
+  assert.deepEqual(view().tables.T5[0].slots?.map(v => v.votes), [1, 1, 1])
+  assert.deepEqual(view().tables.T5[0].paused, [])
+})
+
+test("rechecking immutable observations preserves the caller and latches failures", () => {
+  const { book, batch } = scheduled()
+  const state = book()
+  const observations = new Map(batch.proofs.documents.map(d => [d.anchorCommitOrMsgId, d.sha256]))
+  const first = structuredClone(state)
+  observations.set(feature.anchorCommitOrMsgId, H("different"))
+  const locked = recheck(state, batch, observations)
+  assert.deepEqual(state, first)
+  assert.deepEqual(locked, recheck(state, batch, observations))
+  assert.equal(locked.alerts[0].code, "HASH_MISMATCH")
+  assert(locked.locks.size > 1)
+  assert.equal(locked.journal[0].result, "HALTED")
+  const snapshot = structuredClone(locked)
+  observations.set(feature.anchorCommitOrMsgId, feature.sha256)
+  const restored = recheck(locked, batch, observations)
+  assert.deepEqual(locked, snapshot)
+  assert.deepEqual(restored, snapshot)
+  restored.alerts[0].refs.push(999)
+  restored.journal[0].refs.push(999)
+  restored.locks.clear()
+  assert.deepEqual(locked, snapshot)
+})
+
+test("two pending seats and an unrelated hard lock survive selective confirmation", () => {
+  const { apply, send, view, book, batch } = scheduled()
+  const other = { ...feature, objectId: "F00-02", anchorCommitOrMsgId: "git:" + "c".repeat(40) }
+  assert.equal(apply(other), "APPLIED")
+  assert.equal(apply(other, " "), "HALTED")
+  function record(seat: string, acceptanceId: string) {
+    const signer = seat.toLowerCase()
+    const sha256 = H("pending " + seat)
+    const anchorCommitOrMsgId = "git:" + sha256.slice(0, 40)
+    const { sha256: oldHash, anchorCommitOrMsgId: oldAnchor, ...parent } = feature
+    const ballot = {
+      ...parent, table: "T5", objectId: rel + 1, revision: rev, action: "ACCEPTANCE_SIGNED",
+      fromSeat: seat, payload: { acceptanceId, verdict: "PASS" }
+    }
+    const vote = { signer, fromSeat: seat, timestamp, sha256, anchorCommitOrMsgId, ...ballot.payload }
+    const statement = H(J([signer, ballot]))
+    batch.proofs.documents.push({ sha256, anchorCommitOrMsgId, subject: signer, statement })
+    send("T5", rel + 1, "SURROGATE_RECORDED", "LEAD", { vote }, "HALTED")
+    const receipt = book().facts.at(-1)?.event.anchorCommitOrMsgId
+    assert(receipt)
+    return { vote, receipt }
+  }
+  const ux = record("UX", ids[1])
+  const qa = record("QA", ids[2])
+  send("T5", rel + 1, "READBACK_CONFIRMED", "UX", ux)
+  assert.deepEqual(view().tables.T5[0].slots?.map(s => s.verdict), ["EMPTY", "PASS", "READBACK_PENDING"])
+  assert.deepEqual(book().alerts.map(a => a.code), ["KEY_CONFLICT", "READBACK_PENDING"])
+  send("T5", rel + 1, "READBACK_CONFIRMED", "QA", qa)
+  assert.deepEqual(book().alerts.map(a => a.code), ["KEY_CONFLICT"])
+  assert.equal(book().locks.size, 1)
+  assert.equal(view().tables.T1[1].lock, "AWAITING_AUDIT_HALT")
+})

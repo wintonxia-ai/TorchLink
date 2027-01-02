@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { check, required, missing, type Event, type Fact, type Measure, type Proofs } from "./types.mjs"
+import { check, required, missing, type Event, type Fact, type Observations, type Proofs } from "./types.mjs"
 import { fields, matches } from "./parse.mjs"
 import { anchor, digest, subject } from "./validate.mjs"
 
@@ -37,11 +37,11 @@ export function signed(e: Event): Event {
   check(signer)
   return { ...e, ...signature, action: "ACCEPTANCE_SIGNED", payload: { acceptanceId, verdict } }
 }
-export function evidence(f: Fact, p: Proofs, measure: Measure) {
+export function evidence(f: Fact, p: Proofs, observations: Observations) {
   function inspect(user: string, event: Event) {
     const { anchorCommitOrMsgId: key, sha256: expected, ...body } = event
     const document = p.documents.find(d => d.anchorCommitOrMsgId === key)
-    const observed = measure(key)
+    const observed = required(observations.get(key))
     if (!document || observed === missing) return { code: "ORIGINAL_MISSING", expected, observed }
     if (expected !== observed) return { code: "HASH_MISMATCH", expected, observed }
     const statement = H(J([user, body]))

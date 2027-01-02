@@ -35,6 +35,12 @@ export function release(facts: Fact[], id: string) {
 export function frozen(book: Book, r: string) {
   return [...book.keys.values()].some(f => f.event.revision === r && book.locks.has(f.target))
 }
+export function effectiveApproval(book: Book, id: string) {
+  const { approval, green } = release(book.facts, id)
+  if (!approval || !green || book.locks.has(approval.target)) return
+  const r = approval.event.revision
+  if (!frozen(book, r) && !defects(revision(book.facts, r)).some(strong)) return approval
+}
 export function receiptValid(p: Policy, e: Event) {
   const vote = required(e.payload.vote)
   const start = Date.parse(vote.timestamp)
@@ -75,11 +81,11 @@ export function transition(book: Book, next: Fact) {
     check(version(r) === (prior ? version(prior.event.revision) : 0) + 1)
     check((op === "FEATURE_DEFINED") === !prior)
     if (op !== "FEATURE_EFFECTIVE") return
-    const approval = release(facts, required(p.effectiveVersion)).approval
-    check(!e.is_drill && approval && !frozen(book, approval.event.revision))
+    const approval = effectiveApproval(book, required(p.effectiveVersion))
+    check(!e.is_drill && approval)
     const approved = revision(facts, approval.event.revision)
     const last = own.filter(f => action(f) === op).at(-1)
-    check(approved[0].event.payload.feature === id && !defects(approved).some(strong))
+    check(approved[0].event.payload.feature === id)
     check(onObject(facts, approved[0].event.objectId).at(-1)?.event.revision === approval.event.revision)
     check(approved.filter(f => action(f) === "RELEASE_LOCKED").at(-1)?.event.objectId === p.effectiveVersion)
     if (last) {

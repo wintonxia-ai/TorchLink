@@ -1,4 +1,7 @@
-import { check, required, missing, none, type Batch, type Book, type Fact, type Failure, type Measure, type RecordLine, type Row } from "./types.mjs"
+import {
+  check, required, missing, none, type Batch, type Book, type Fact,
+  type Failure, type Observations, type RecordLine, type Row
+} from "./types.mjs"
 import { extract, readJson } from "./parse.mjs"
 import { validate } from "./validate.mjs"
 import { authorize } from "./identity.mjs"
@@ -51,13 +54,15 @@ function halt(book: Book, f: Fact, issue: Failure, refs = [f.seq]) {
     }
   } while (size !== book.locks.size)
 }
-export function recheck(state: Book, batch: Batch, measure: Measure) {
+export function recheck(previous: Book, batch: Batch, observations: Observations) {
+  const state = structuredClone(previous)
   for (const f of state.keys.values()) {
-    const issue = evidence(f, batch.proofs, measure)
+    const issue = evidence(f, batch.proofs, observations)
     if (!issue) continue
     halt(state, f, issue)
     state.journal[f.seq - 1] = { ...state.journal[f.seq - 1], result: "HALTED", code: issue.code }
   }
+  return state
 }
 export function reduce(previous: Book, plan: Plan, proof: Failure | undefined, verify: boolean) {
   const { line, claim, old } = plan
@@ -94,7 +99,8 @@ export function reduce(previous: Book, plan: Plan, proof: Failure | undefined, v
     return record("HALTED", "READBACK_PENDING", refs)
   }
   if (event.action === "READBACK_CONFIRMED") {
-    const match = book.facts.find(f => f.event.anchorCommitOrMsgId === event.payload.receipt)
+    const match = previous.facts.find(f => waiting(f) && f.target === claim.target &&
+      f.event.anchorCommitOrMsgId === event.payload.receipt && f.event.payload.vote?.fromSeat === event.fromSeat)
     check(match && match.event.payload.vote?.signer === event.payload.vote?.signer)
     book.alerts = book.alerts.filter(a => a.code !== "READBACK_PENDING" || a.seq !== match.seq)
   }

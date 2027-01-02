@@ -1,6 +1,9 @@
 import * as fs from "node:fs"
 import { isAbsolute, join, parse, relative, resolve, sep } from "node:path"
-import { check, missing, none, zero, type Batch, type Book, type Measure, type Options, type Policy, type Proofs, type Segment } from "./types.mjs"
+import {
+  check, missing, none, zero, type Batch, type Book, type Fact,
+  type Observations, type Options, type Policy, type Proofs, type Segment
+} from "./types.mjs"
 import { matches, readJson } from "./parse.mjs"
 import { digest } from "./validate.mjs"
 import { policy } from "./identity.mjs"
@@ -12,10 +15,11 @@ function segment(value: string) {
   return value
 }
 function identity(stat: fs.BigIntStats) {
-  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join("-")
+  return [stat.dev, stat.ino, stat.nlink, stat.size, stat.mtimeNs, stat.ctimeNs].join("-")
 }
 function inspect(path: string, directory: boolean) {
   const stat = fs.lstatSync(path, { bigint: true })
+  check(stat.dev === fs.lstatSync(parse(path).root, { bigint: true }).dev)
   check(!stat.isSymbolicLink() && stat.ino && fs.realpathSync.native(path) === path)
   check(directory ? stat.isDirectory() : stat.isFile() && stat.nlink === 1n)
   return identity(stat)
@@ -25,9 +29,11 @@ function directory(path: string, create = false) {
   inspect(path, true)
   return path
 }
-function openRoot(options: Options) {
+type Archive = ReadonlyMap<string, readonly string[]>
+function openRoot(options: Options, archive?: Archive) {
   const { root, mode, project, verify } = options
   check(isAbsolute(root) && resolve(root) === root && !root.startsWith(sep + sep))
+  if (process.platform === "win32") check(/^[A-Za-z]:\\/.test(root))
   let path = directory(parse(root).root)
   for (const part of root.slice(path.length).split(sep)) path = directory(join(path, segment(part)))
   const zone = directory(join(path, mode))
@@ -37,10 +43,11 @@ function openRoot(options: Options) {
   const base = directory(join(zone, segment(code)))
   const input = directory(join(base, "in"))
   const originals = directory(join(base, "originals"))
-  const area = verify ? base : directory(join(base, "preview"), true)
-  const audit = directory(join(area, "audit"), !verify)
-  const out = directory(join(area, "out"), !verify)
-  const raw = directory(join(audit, "raw"), true)
+  const fresh = !archive && options.head === zero
+  const area = verify ? base : directory(join(base, "preview"), fresh)
+  const audit = directory(join(area, "audit"), fresh && !verify)
+  const out = directory(join(area, "out"), fresh && !verify)
+  const raw = directory(join(audit, "raw"), fresh && !fs.readdirSync(audit).length)
   function locate(dir: string, name: string) {
     const path = join(dir, segment(name))
     const rel = relative(base, path)
@@ -112,27 +119,33 @@ function openRoot(options: Options) {
     rows.forEach(preserve)
     const observed = new Map<string, string>()
     function measure(anchor: string) {
-      const cached = observed.get(anchor)
-      if (cached !== undefined) return cached
+      if (observed.has(anchor)) return
       const file = H(J([project, p.is_drill, anchor])) + ".bin"
       let hash = missing
       if (meta) {
         const pair = meta[5].find(([key]) => key === anchor)
         check(pair)
         if (pair[1] !== missing) hash = preserve(stored(pair[1]))
-      } else if (fs.lstatSync(locate(originals, file), { throwIfNoEntry: false })) {
+      } else {
+        const path = locate(originals, file)
         try {
-          hash = preserve(read(originals, file))
+          if (fs.lstatSync(path, { throwIfNoEntry: false })) hash = preserve(read(originals, file))
         } catch (err) {
           const code = (err as NodeJS.ErrnoException).code
           if (!code || !["EACCES", "EPERM", "EIO", "ENOENT", "EBUSY"].includes(code)) throw err
         }
       }
       observed.set(anchor, hash)
-      return hash
+    }
+    function collect(facts: Iterable<Fact>): Observations {
+      for (const { event } of facts) {
+        measure(event.anchorCommitOrMsgId)
+        if (event.payload.vote) measure(event.payload.vote.anchorCommitOrMsgId)
+      }
+      return new Map(observed)
     }
     const batch: Batch = { policy: p, proofs: proof, rows, pin, hashes }
-    return { batch, copies, measure, observed }
+    return { batch, copies, collect, observed }
   }
   function history() {
     const chain = new Map<string, { run: string, meta: Segment }>()
@@ -150,7 +163,9 @@ function openRoot(options: Options) {
     check(chain.has(zero) || !chain.size)
     return chain
   }
-  function finish(run: string, meta: Segment, journal: string, files: Record<string, string>, copies: Map<string, Buffer>, replay: boolean) {
+  function finish(run: string, head: string, meta: Segment, journal: string,
+    files: Record<string, string>, copies: Map<string, Buffer>, replay: boolean) {
+    check(!archive || replay)
     for (const [hash, bytes] of copies) {
       const name = hash + ".bin"
       publish(raw, name, bytes, !!fs.lstatSync(locate(raw, name), { throwIfNoEntry: false }))
@@ -160,16 +175,33 @@ function openRoot(options: Options) {
     const dir = locate(out, run)
     if (!replay) fs.mkdirSync(dir)
     directory(dir)
-    for (const [name, body] of Object.entries(files)) publish(dir, name, Buffer.from(body), replay)
-    const marker = H(J(Object.entries(files).map(([name, body]) => [name, H(body)])))
-    publish(dir, "COMPLETE", Buffer.from(marker + "\n"), replay)
+    const names = ["ledger-state.json", "BOARD.md", "BOARD.html"]
+    const marker = locate(dir, "COMPLETE")
+    if (archive) {
+      // Independently pinned 03 triples only. Never select legacy by marker type.
+      const pairs = names.map(name => [name, H(read(dir, name))])
+      check(fs.readdirSync(dir).length === 4 && J(pairs.map(pair => pair[1])) === J(archive.get(run)))
+      return publish(dir, "COMPLETE", Buffer.from(H(J(pairs)) + "\n"), true)
+    }
+    const hashes = names.map(name => {
+      const bytes = Buffer.from(files[name])
+      publish(dir, name, bytes, replay)
+      return H(bytes)
+    })
+    const seal = H(J(["TL-COL-PUBLISH/v1", project, mode === "drill", verify, meta[1], run, head, ...hashes]))
+    publish(dir, "SEAL", Buffer.from(seal + "\n"), replay)
+    check(fs.readdirSync(dir).length === (replay ? 5 : 4))
+    if (replay) return check(fs.readdirSync(directory(marker)).length === 0)
+    check(!fs.lstatSync(marker, { throwIfNoEntry: false }))
+    fs.mkdirSync(locate(dir, "COMPLETE"))
   }
   return { source, history, finish }
 }
-type Fold = (batch: Batch, measure: Measure) => Book
+type Collect = (facts: Iterable<Fact>) => Observations
+type Fold = (batch: Batch, collect: Collect) => Book
 type Output<T> = (run: string, head: string) => { view: T, files: Record<string, string> }
-export function replay<T,>(options: Options, fold: Fold, output: Output<T>) {
-  const io = openRoot(options)
+export function replay<T,>(options: Options, fold: Fold, output: Output<T>, archive?: Archive) {
+  const io = openRoot(options, archive)
   const chain = io.history()
   const { mode, verify } = options
   let prev = zero
@@ -180,9 +212,9 @@ export function replay<T,>(options: Options, fold: Fold, output: Output<T>) {
     const old = chain.get(prev)
     if (old) chain.delete(prev)
     else check(!chain.size && prev === options.head)
-    const { batch, copies, measure, observed } = io.source(previous, old?.meta)
+    const { batch, copies, collect, observed } = io.source(previous, old?.meta)
     const { pin, hashes } = batch
-    const state = fold(batch, measure)
+    const state = fold(batch, collect)
     const pairs = [...observed].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
     const obs = H(J([pin, mode, verify, pairs]))
     if (last && obs === lastObs) {
@@ -199,7 +231,7 @@ export function replay<T,>(options: Options, fold: Fold, output: Output<T>) {
       return J({ ...record, head: prev }) + "\n"
     })
     const { view, files } = output(run, prev)
-    io.finish(run, meta, lines.join(""), files, copies, !!old)
+    io.finish(run, prev, meta, lines.join(""), files, copies, !!old)
     if (!old) return view
     previous = batch
     lastObs = obs

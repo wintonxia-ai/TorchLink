@@ -24,7 +24,7 @@ export function render(state: ReturnType<typeof project>) {
     SURROGATE_RECORDED: "代录", READBACK_CONFIRMED: "本人回读", ACCEPTANCE_SIGNED: "签验"
   }
   const stages = (item: Item) => item.history.map(h => {
-    const result = h.verdict ?? h.original?.verdict
+    const result = h.action === "SURROGATE_RECORDED" ? "READBACK_PENDING" : h.verdict ?? h.original?.verdict
     return ["#" + h.seq, h.seat, steps[h.action] ?? h.action, h.rel, h.severity, h.due, result].filter(Boolean).join(" ")
   }).join(" → ")
   sections.set("我方待办", all.flatMap(item => item.todo.map(op => label(item) + " · " + op)))
@@ -32,8 +32,11 @@ export function render(state: ReturnType<typeof project>) {
   const failed = data.T5.filter(item => item.veto || item.returned)
   sections.set("阻断缺陷与退回", [...blocked, ...failed].map(item => label(item) + " · " + stages(item)))
   sections.set("待三岗并行验收", data.T5.map(item => {
-    const votes = (item.slots ?? []).map(v => [v.seat, v.verdict, v.acceptanceId, v.seq && "#" + v.seq].filter(Boolean).join(" "))
-    return [label(item), ...votes].join("　·　")
+    const votes = (item.slots ?? []).map(v => [
+      v.seat, v.verdict, v.lock && "零票", v.acceptanceId, v.seq && "#" + v.seq
+    ].filter(Boolean).join(" "))
+    const paused = item.paused.length ? "待回读，暂停 " + item.paused.join("、") : ""
+    return [label(item), ...votes, paused].filter(Boolean).join("　·　")
   }))
   const locks = all.filter(item => item.lock).map(label)
   const issues = state.alerts.map(a => {
@@ -44,7 +47,8 @@ export function render(state: ReturnType<typeof project>) {
   const titles = ["功能", "需求", "任务", "缺陷", "锁版与验收"]
   tables.forEach((t, i) => {
     sections.set(t + "　" + titles[i], data[t].map(item => {
-      const effect = item.effectiveVersion ? " 生效版 " + item.effectiveVersion : ""
+      const prefix = item.valid ? " 生效版 " : " 历史指针 "
+      const effect = item.effectiveVersion ? prefix + item.effectiveVersion : ""
       const validity = item.valid ? "当前" : "历史或暂停"
       return label(item) + effect + " · " + validity + " · " + stages(item)
     }))
