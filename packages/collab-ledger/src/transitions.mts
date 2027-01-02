@@ -22,15 +22,17 @@ export function release(facts: Fact[], id: string) {
   const history = onObject(facts, id)
   const slots = seats.map(s => history.filter(f => slot(f) === s).at(-1))
   const pending = slots.filter((f): f is Fact => !!f && waiting(f))
-  const failed = slots.some(f => f && !waiting(f) && ballot(f).verdict === "FAIL")
-  const returned = facts.some(f => {
+  const failure = slots.find(f => f && !waiting(f) && ballot(f).verdict === "FAIL")
+  const returns = facts.filter(f => {
     if (f.event.payload.rel !== id) return false
     const retest = action(f) === "RETESTED" && f.event.payload.verdict === "FAIL"
     return strong(f) || (retest && strong(onObject(facts, f.event.objectId)[0]))
   })
+  const failed = !!failure
+  const returned = returns.length > 0
   const green = !returned && !failed && slots.every(f => f && !waiting(f) && ballot(f).verdict === "PASS")
   const approval = history.find(f => action(f) === "RELEASE_APPROVED")
-  return { slots, pending, failed, returned, green, approval }
+  return { slots, pending, failed, returned, green, approval, causes: [failure, ...returns] }
 }
 export function frozen(book: Book, r: string) {
   return [...book.keys.values()].some(f => f.event.revision === r && book.locks.has(f.target))
@@ -69,7 +71,6 @@ export function transition(book: Book, next: Fact) {
   const rel = latest?.event.objectId
   const state = release(group, rel ?? "")
   const open = defects(group)
-  const canRevise = state.failed || state.returned || open.length > 0
   function link(...items: (Fact | undefined)[]) {
     for (const f of items) {
       check(f && !locks.has(f.target))
@@ -112,19 +113,18 @@ export function transition(book: Book, next: Fact) {
   if (op === "TAKEN") return check(action(req) === "ISSUED")
   if (op === "SCHEDULED") return check(action(req) === "TAKEN" && required(p.due) >= dateOf(e.timestamp))
   check(action(req) === "SCHEDULED")
-  if (op === "TASK_OPENED") {
-    check(!first && (!latest || canRevise))
-    if (latest) link(latest)
-    return
+  if (latest && (op === "TASK_OPENED" || op === "RELEASE_LOCKED")) {
+    const basis = [...state.causes, ...open].find(f => f && !locks.has(f.target))
+    link(latest, basis)
   }
+  if (op === "TASK_OPENED") return check(!first)
   if (op === "ENGINEERING_SUBMITTED") return check(prior && action(prior) === "TASK_OPENED")
   const tasks = group.filter(f => action(f) === "TASK_OPENED")
   const submissions = group.filter(f => action(f) === "ENGINEERING_SUBMITTED")
   if (op === "RELEASE_LOCKED") {
     check(!first && rel === p.prevVersion && !state.pending.length && tasks.length === submissions.length)
-    check(!latest || (canRevise && p.build !== latest.event.payload.build))
+    check(!latest || p.build !== latest.event.payload.build)
     check(submissions.some(f => f.seq > (latest?.seq ?? 0) && f.event.payload.build === p.build))
-    if (latest) link(latest)
     link(...submissions)
     return
   }

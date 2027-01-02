@@ -114,7 +114,12 @@ function fixture() {
     const payload = n === 1 ? { build } : { build, prevVersion: rel + (n - 1) }
     send("T5", rel + n, "RELEASE_LOCKED", "LEAD", payload)
   }
-  return { apply, send, lock, batch, book: () => state, view: () => project(state, "run", "head", true) }
+  function observe(absentSeq?: number) {
+    const seen = new Map(batch.proofs.documents.map(d => [d.anchorCommitOrMsgId, d.sha256]))
+    if (absentSeq) seen.set(batch.proofs.origin[absentSeq - 1].anchorCommitOrMsgId, "MISSING")
+    state = recheck(state, batch, seen)
+  }
+  return { observe, apply, send, lock, batch, book: () => state, view: () => project(state, "run", "head", true) }
 }
 test("same key retains conflict, ignores an unauthorized sender", () => {
   const { apply, view } = fixture()
@@ -512,3 +517,112 @@ test("a later missing defect suspends an existing pointer while preserving votes
   assert.deepEqual(T5[0].slots?.map(s => s.votes), [1, 1, 1])
   for (const output of Object.values(render(run.view()))) assert(output.includes("历史指针"))
 })
+
+const secondTask = task + 2
+const nextBuild = "2".repeat(40)
+const secondLock = { build: nextBuild, prevVersion: rel + 1 }
+const openPayload = {
+  rel: rel + 1, severity: "P2", blocking: false, source: "T", owner: "lead", fixer: "member"
+}
+function signedWithDefect(severity = "P2") {
+  const run = scheduled()
+  run.send("T5", rel + 1, "ACCEPTANCE_SIGNED", "BIZ", { acceptanceId: ids[0], verdict: "PASS" })
+  run.send("T4", bug, "DEFECT_OPENED", "QA", { ...openPayload, severity })
+  assert.deepEqual(run.book().facts[8].refs, [4, 7])
+  assert.equal(run.view().verification, "VERIFIED")
+  assert.equal(run.view().tables.T4[0].valid, true)
+  return run
+}
+function checkRevision(run: ReturnType<typeof scheduled>, locked: number[], refused: number[]) {
+  const state = run.view()
+  const index = Object.values(state.index).sort((a, b) => a.seq - b.seq)
+  const facts = run.book().facts
+  assert.deepEqual(index.map(i => i.seq), facts.map(f => f.seq))
+  assert.deepEqual(index.filter(i => i.lock).map(i => i.seq), locked)
+  assert.deepEqual(run.book().journal.filter(j => j.result === "REJECTED").map(j => j.seq), refused)
+  for (const n of refused) assert(!state.index[run.book().journal[n - 1].keyHash])
+  const history = Object.values(state.tables).flat().flatMap(r => r.history).sort((a, b) => a.seq - b.seq)
+  assert.deepEqual(history.map(h => h.refs), facts.map(f => f.refs))
+  assert.deepEqual(index.map(i => i.refs), facts.map(f => f.refs))
+  assert.equal(state.tables.T2[0].status, "AWAITING_ACCEPTANCE")
+  for (const output of Object.values(render(state))) {
+    const board = output.replaceAll("\\", "")
+    for (const item of Object.values(state.tables).flat()) {
+      const label = [item.objectId, item.revision, item.status, item.lock].filter(Boolean).join(" ")
+      assert(board.includes(`${label} · ${item.valid ? "当前" : "历史或暂停"}`))
+    }
+    assert.equal(board.includes(secondTask), state.tables.T3.length > 1)
+    assert.equal(board.includes(rel + 2), state.tables.T5.length > 1)
+  }
+  return J([state, render(state)])
+}
+
+for (const severity of ["P2", "P1"]) {
+  test(`P1-08 locked open or return cannot authorize revision ${severity}`, () => {
+    const run = signedWithDefect(severity)
+    run.observe(9)
+    run.send("T3", secondTask, "TASK_OPENED", "LEAD", { name: "Task" }, "REJECTED")
+    run.send("T3", secondTask, "ENGINEERING_SUBMITTED", "LEAD", { build: nextBuild }, "REJECTED")
+    run.send("T5", rel + 2, "RELEASE_LOCKED", "LEAD", secondLock, "REJECTED")
+    for (const i of [1, 2]) {
+      run.send("T5", rel + 1, "ACCEPTANCE_SIGNED", seats[i], { acceptanceId: ids[i], verdict: "PASS" })
+    }
+    const a = run.view().tables.T5[0]
+    assert.equal(a.returned, severity === "P1")
+    assert.deepEqual(a.slots?.map(s => s.votes), [1, 1, 1])
+    assert.equal(a.lock, undefined)
+    run.send("T5", rel + 1, "RELEASE_APPROVED", "APPROVER", {}, "REJECTED")
+    checkRevision(run, [9], [10, 11, 12, 15])
+  })
+}
+test("P1-08 a task loses its actual permission before the successor lock", () => {
+  const run = signedWithDefect()
+  run.send("T3", secondTask, "TASK_OPENED", "LEAD", { name: "Task" })
+  run.send("T3", secondTask, "ENGINEERING_SUBMITTED", "LEAD", { build: nextBuild })
+  assert.deepEqual(run.book().facts[9].refs, [4, 7, 9])
+  run.observe(9)
+  run.send("T5", rel + 2, "RELEASE_LOCKED", "LEAD", secondLock, "REJECTED")
+  assert.equal(run.view().tables.T3[1].valid, false)
+  assert.equal(run.view().tables.T5[0].valid, true)
+  checkRevision(run, [9, 10, 11], [12])
+})
+test("P1-08 the same dependency reaches a locked successor even after restoration", () => {
+  function play() {
+    const run = signedWithDefect()
+    run.lock(2)
+    assert.deepEqual(run.book().facts[11].refs, [4, 7, 9, 6, 11])
+    assert.equal(run.view().tables.T5[1].valid, true)
+    run.observe(9)
+    assert.equal(run.view().tables.T5[1].valid, false)
+    const frozen = checkRevision(run, [9, 10, 11, 12], [])
+    for (const missing of [9, undefined, undefined]) {
+      run.observe(missing)
+      assert.equal(checkRevision(run, [9, 10, 11, 12], []), frozen)
+    }
+    return frozen
+  }
+  assert.equal(play(), play())
+})
+for (const source of ["open", "return", "failure"]) {
+  test(`P1-08 deterministic active basis only ${source}`, () => {
+    const run = signedWithDefect()
+    run.send("T4", "BUG-20270102-002", "DEFECT_OPENED", "QA", openPayload)
+    const severity = source === "open" ? "P2" : "P1"
+    run.send("T4", "BUG-20270102-003", "DEFECT_OPENED", "QA", { ...openPayload, severity })
+    if (source === "failure") {
+      run.send("T5", rel + 1, "ACCEPTANCE_SIGNED", "QA", { acceptanceId: ids[2], verdict: "FAIL" })
+      run.send("T5", rel + 1, "ACCEPTANCE_SIGNED", "UX", { acceptanceId: ids[1], verdict: "FAIL" })
+    }
+    run.observe(9)
+    run.lock(2)
+    const cause = source === "open" ? 10 : source === "return" ? 11 : 13
+    const facts = run.book().facts
+    assert.deepEqual(facts.at(-3)?.refs, [4, 7, cause])
+    assert.deepEqual(facts.at(-1)?.refs, [4, 7, cause, 6, facts.length - 1])
+    assert(run.view().tables.T5[1].valid)
+    checkRevision(run, [9], [])
+    run.observe(cause === 10 ? 11 : 10)
+    assert(run.view().tables.T5[1].valid)
+    checkRevision(run, [9, cause === 10 ? 11 : 10], [])
+  })
+}
