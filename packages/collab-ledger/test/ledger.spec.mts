@@ -114,9 +114,9 @@ function fixture() {
     const payload = n === 1 ? { build } : { build, prevVersion: rel + (n - 1) }
     send("T5", rel + n, "RELEASE_LOCKED", "LEAD", payload)
   }
-  function observe(absentSeq?: number) {
+  function observe(absentSeq?: number, observation = "MISSING") {
     const seen = new Map(batch.proofs.documents.map(d => [d.anchorCommitOrMsgId, d.sha256]))
-    if (absentSeq) seen.set(batch.proofs.origin[absentSeq - 1].anchorCommitOrMsgId, "MISSING")
+    if (absentSeq) seen.set(batch.proofs.origin[absentSeq - 1].anchorCommitOrMsgId, observation)
     state = recheck(state, batch, seen)
   }
   return { observe, apply, send, lock, batch, book: () => state, view: () => project(state, "run", "head", true) }
@@ -375,22 +375,22 @@ function missingDefect(run: Trial, n: number) {
   assert.equal(run.book().alerts.at(-1)?.code, "ORIGINAL_MISSING")
 }
 
-function passTwoAndRecord(run: Trial) {
+function passTwoAndRecord(run: Trial, releaseId = rel + 1, passIds = ids) {
   for (const [i, seat] of seats.slice(0, 2).entries()) {
-    run.send("T5", rel + 1, "ACCEPTANCE_SIGNED", seat, { acceptanceId: ids[i], verdict: "PASS" })
+    run.send("T5", releaseId, "ACCEPTANCE_SIGNED", seat, { acceptanceId: passIds[i], verdict: "PASS" })
   }
   const vote = {
     signer: "qa", fromSeat: "QA", timestamp, anchorCommitOrMsgId: "git:" + "b".repeat(40),
-    sha256: H("original"), acceptanceId: ids[2], verdict: "PASS"
+    sha256: H("original"), acceptanceId: passIds[2], verdict: "PASS"
   }
   const { sha256, anchorCommitOrMsgId } = vote
   const { sha256: oldHash, anchorCommitOrMsgId: oldAnchor, ...parent } = feature
   const body = {
-    ...parent, table: "T5", objectId: rel + 1, revision: rev, action: "ACCEPTANCE_SIGNED",
-    fromSeat: "QA", payload: { acceptanceId: ids[2], verdict: "PASS" }
+    ...parent, table: "T5", objectId: releaseId, revision: rev, action: "ACCEPTANCE_SIGNED",
+    fromSeat: "QA", payload: { acceptanceId: passIds[2], verdict: "PASS" }
   }
   run.batch.proofs.documents.push({ sha256, anchorCommitOrMsgId, subject: "qa", statement: H(J(["qa", body])) })
-  run.send("T5", rel + 1, "SURROGATE_RECORDED", "LEAD", { vote }, "HALTED")
+  run.send("T5", releaseId, "SURROGATE_RECORDED", "LEAD", { vote }, "HALTED")
   const receipt = run.book().facts.at(-1)?.event.anchorCommitOrMsgId
   assert(receipt)
   return { vote, receipt }
@@ -548,7 +548,9 @@ function checkRevision(run: ReturnType<typeof scheduled>, locked: number[], refu
   for (const output of Object.values(render(state))) {
     const board = output.replaceAll("\\", "")
     for (const item of Object.values(state.tables).flat()) {
-      const label = [item.objectId, item.revision, item.status, item.lock].filter(Boolean).join(" ")
+      const fields = [item.objectId, item.revision, item.status, item.lock]
+      if (item.effectiveVersion) fields.push(item.valid ? "生效版" : "历史指针", item.effectiveVersion)
+      const label = fields.filter(Boolean).join(" ")
       assert(board.includes(`${label} · ${item.valid ? "当前" : "历史或暂停"}`))
     }
     assert.equal(board.includes(secondTask), state.tables.T3.length > 1)
@@ -626,3 +628,118 @@ for (const source of ["open", "return", "failure"]) {
     checkRevision(run, [9, cause === 10 ? 11 : 10], [])
   })
 }
+
+const approvalB = rel + 2
+const pendingC = rel + 3
+const passesB = ["ACC-20270102-004", "ACC-20270102-005", "ACC-20270102-006"]
+const passesC = ["ACC-20270102-007", "ACC-20270102-008", "ACC-20270102-009"]
+function retestedB(kind: string) {
+  const run = scheduled()
+  const verdict = kind === "basis" ? "PASS" : "FAIL"
+  const severity = kind === "blocker" ? "P1" : "P2"
+  run.send("T5", rel + 1, "ACCEPTANCE_SIGNED", "BIZ", { acceptanceId: ids[0], verdict })
+  run.send("T4", bug, "DEFECT_OPENED", "QA", { ...openPayload, severity })
+  run.lock(2)
+  run.send("T4", bug, "READY_FOR_RETEST", "MEMBER", { rel: approvalB })
+  run.send("T4", bug, "RETESTED", "QA", { rel: approvalB, verdict: "PASS" })
+  for (const [i, seat] of seats.entries()) {
+    run.send("T5", approvalB, "ACCEPTANCE_SIGNED", seat, { acceptanceId: passesB[i], verdict: "PASS" })
+  }
+  const basis = kind === "basis" ? 9 : 8
+  assert.deepEqual(run.book().facts[9].refs, [4, 7, basis])
+  assert.deepEqual(run.book().facts[11].refs, [4, 7, basis, 6, 11])
+  return run
+}
+
+for (const kind of ["closed-first", "approved-first", "basis", "blocker"]) {
+  for (const altered of [false, true]) {
+    test(`P1-09 approval dependencies ${kind} changed=${altered}`, () => {
+      const run = retestedB(kind)
+      const approve = () => run.send("T5", approvalB, "RELEASE_APPROVED", "APPROVER", {})
+      const approvedFirst = kind === "approved-first"
+      const closure = approvedFirst ? 19 : 18
+      if (approvedFirst) {
+        assert.equal(run.view().tables.T4[0].status, "PASS")
+        approve()
+      }
+      if (kind === "blocker") {
+        run.send("T4", bug, "CLOSE_BLOCKER", "QA", { rel: approvalB, passIds: passesB })
+      } else {
+        run.send("T4", bug, "CLOSE_DEFECT", "QA", { rel: approvalB })
+      }
+      if (!approvedFirst) approve()
+      const approval = run.book().facts[approvedFirst ? 17 : 18]
+      assert.equal(approval.event.action, "RELEASE_APPROVED")
+      const approvalRefs = [17, 4, 12, 15, 16]
+      if (kind === "blocker") approvalRefs.push(closure)
+      assert.deepEqual(approval.refs, approvalRefs)
+      assert.equal(run.view().tables.T5[1].status, "APPROVED")
+      run.send("T4", "BUG-20270102-002", "DEFECT_OPENED", "QA", { ...openPayload, rel: approvalB })
+      run.lock(3)
+      const confirmation = passTwoAndRecord(run, pendingC, passesC)
+      assert.equal(run.book().facts.length, 26)
+      assert.deepEqual(run.book().facts[20].refs, [4, 12, 20])
+      assert.deepEqual(run.book().facts[22].refs, [4, 12, 20, 6, 11, 22])
+      assert.deepEqual(run.view().tables.T5[2].todo, ["READBACK_CONFIRMED"])
+      const linked = kind === "basis" || kind === "blocker"
+      const priorLocks = kind === "basis" ? [9, 10, 11] : [9]
+      const downstream = Array.from({ length: 15 }, (_, i) => 12 + i)
+      const locked = linked ? [...priorLocks, ...downstream] : [9, 13, 14, closure]
+      const issue = altered ? "HASH_MISMATCH" : "ORIGINAL_MISSING"
+      run.observe(closure, altered ? H("different content") : "MISSING")
+      function inspect(confirmed: boolean) {
+        const state = run.view()
+        const { T2, T4, T5 } = state.tables
+        assert.equal(T2[0].status, "AWAITING_ACCEPTANCE")
+        assert.equal(T4[0].lock, "AWAITING_AUDIT_HALT")
+        assert.deepEqual(T5[1].slots?.map(s => s.votes), linked ? [0, 0, 0] : [1, 1, 1])
+        assert.deepEqual(T5[2].slots?.map(s => s.votes), linked ? [0, 0, 0] : [1, 1, Number(confirmed)])
+        assert.deepEqual(T5[2].todo, linked || confirmed ? [] : ["READBACK_CONFIRMED"])
+        assert.equal(T5[2].status, "PENDING")
+        assert.deepEqual(run.book().alerts.map(a => a.code).sort(), confirmed ? [issue] : [issue, "READBACK_PENDING"])
+        for (const output of Object.values(render(state))) {
+          const board = output.replaceAll("\\", "")
+          const todo = board.split("阻断缺陷与退回")[0]
+          assert(!todo.includes("RELEASE_APPROVED") && !todo.includes("CLOSE_BLOCKER"))
+          assert.equal(todo.includes("READBACK_CONFIRMED"), !linked && !confirmed)
+          assert.equal(board.split("零票").length - 1, linked ? 6 : confirmed ? 0 : 1)
+          assert(board.includes(issue) && board.includes("AWAITING_ACCEPTANCE"))
+        }
+        return checkRevision(run, locked, [])
+      }
+      inspect(false)
+      run.send("T5", pendingC, "READBACK_CONFIRMED", "QA", confirmation, linked ? "HALTED" : "APPLIED")
+      if (linked) {
+        assert.equal(run.book().journal[26].code, "LOCKED")
+        assert.equal(run.book().keys.size, 26)
+      } else {
+        assert.deepEqual(run.book().facts[26].refs, [26, 4, 23])
+        assert.equal(run.book().keys.size, 27)
+      }
+      const after = inspect(!linked)
+      run.observe()
+      assert.equal(inspect(!linked), after)
+      run.observe()
+      assert.equal(inspect(!linked), after)
+      if (!linked) {
+        run.send("T5", pendingC, "RELEASE_APPROVED", "APPROVER", {}, "REJECTED")
+        run.send("T1", feature.objectId, "FEATURE_EFFECTIVE", "PRODUCT", { effectiveVersion: approvalB }, "REJECTED")
+      }
+    })
+  }
+}
+
+test("P1-09 the revision freeze still suspends a previously effective pointer", () => {
+  const run = retestedB("closed-first")
+  run.send("T4", bug, "CLOSE_DEFECT", "QA", { rel: approvalB })
+  run.send("T5", approvalB, "RELEASE_APPROVED", "APPROVER", {})
+  run.send("T1", feature.objectId, "FEATURE_EFFECTIVE", "PRODUCT", { effectiveVersion: approvalB })
+  assert.equal(run.view().tables.T1[1].valid, true)
+  run.observe(18)
+  const { T1, T2, T5 } = run.view().tables
+  assert.equal(T1[1].valid, false)
+  assert.equal(T1[1].effectiveVersion, approvalB)
+  assert.equal(T2[0].status, "AWAITING_ACCEPTANCE")
+  assert.deepEqual(T5[1].slots?.map(s => s.votes), [1, 1, 1])
+  checkRevision(run, [9, 13, 14, 18], [])
+})

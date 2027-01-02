@@ -156,7 +156,7 @@ export function transition(book: Book, next: Fact) {
   }
   if (op === "RELEASE_APPROVED") {
     check(!e.is_drill && !state.approval && state.green && !open.some(strong) && !frozen(book, r))
-    link(...state.slots, ...group.filter(closed))
+    link(...state.slots, ...group.filter(f => action(f) === "CLOSE_BLOCKER"))
     return
   }
   const voter = p.vote?.signer ?? user.subject
